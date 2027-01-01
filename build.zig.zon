@@ -1,0 +1,17 @@
+.{
+    .name = .nixos_history,
+    .version = "0.3.0",
+    .fingerprint = 0xd5699bf1ec58fa98,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .vaxis = .{
+            .url = "git+https://github.com/rockorager/libvaxis?ref=v0.6.0#e596c1c44b6cf7669a020fb9a004cc6a65e5c534",
+            .hash = "vaxis-0.6.0-BWNV_HeFFwB50aGtOrfZCbolmzma5iEFHNtPMm7DGxi5",
+        },
+        .zid = .{
+            .url = "git+https://github.com/stormogulen/zid?ref=v0.4.0#a1f2ace90aa9c3337935225856cb57bd190f3923",
+            .hash = "zid-0.4.0-BE7SizqZBAAVPi5QqpLhhiICznxJtsCHhT78avzUYHik",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "testdata", "README.md" },
+}

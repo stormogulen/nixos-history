@@ -1,0 +1,13 @@
+{"v":1,"id":"01MARSY2R00016MFDD7MC1CYHV","body":{"started":{"action":"switch","revision":{"commit":"3f2a9c1e5b7d4e8a9c217d4e5f6a8b9001234567","dirty":false}}}}
+{"v":1,"id":"01MARTCQG0C14DN79CDR5EVGAZ","body":{"finished":{"attempt":"01MARSY2R00016MFDD7MC1CYHV","outcome":{"succeeded":{"system":"/nix/store/00000000000000000000000000000001-nixos-system-vm-26.11","generation":1}}}}}
+{"v":1,"id":"01MARV0W10V5HMT7Q282FG87NK","body":{"marked":{"attempt":"01MARSY2R00016MFDD7MC1CYHV","verdict":"good","note":"first boot, everything works"}}}
+{"v":1,"id":"01MAS737A0KYHDY74W740J6CKQ","body":{"started":{"action":"switch","revision":{"commit":"3f2a9c1e5b7d4e8a9c217d4e5f6a8b9001234567","dirty":true}}}}
+{"v":1,"id":"01MAS73TV0EVQE3Z14Z1E7QSZB","body":{"finished":{"attempt":"01MAS737A0KYHDY74W740J6CKQ","outcome":{"build_failed":{"status":1}}}}}
+{"v":1,"id":"01MAVHBY00VY897PRJT1WSRPAF","body":{"started":{"action":"switch","revision":{"commit":"b81c7de05b7d4e8a9c217d4e5f6a8b9001234567","dirty":false}}}}
+{"v":1,"id":"01MAVJ1X40B6AN5RQCC1FW9RZ3","body":{"finished":{"attempt":"01MAVHBY00VY897PRJT1WSRPAF","outcome":{"succeeded":{"system":"/nix/store/00000000000000000000000000000002-nixos-system-vm-26.11","generation":2}}}}}
+{"v":1,"id":"01MAVJSPV0TDWFEM7RKA4WHAZ7","body":{"marked":{"attempt":"01MAVHBY00VY897PRJT1WSRPAF","verdict":"bad","note":"no sound after the update"}}}
+{"v":1,"id":"01MAVJVHE0QKV7Z7W5YHKG1M4V","body":{"started":{"action":"rollback","revision":{"commit":"3f2a9c1e5b7d4e8a9c217d4e5f6a8b9001234567","dirty":false}}}}
+{"v":1,"id":"01MAVJVV6GG5E46NK3PQRDH41Z","body":{"finished":{"attempt":"01MAVJVHE0QKV7Z7W5YHKG1M4V","outcome":{"succeeded":{"system":"/nix/store/00000000000000000000000000000001-nixos-system-vm-26.11","generation":1}}}}}
+{"v":1,"id":"01MAYWYA80Y0KCK259D1Q4Q70K","body":{"started":{"action":"test","revision":{"commit":"b81c7de05b7d4e8a9c217d4e5f6a8b9001234567","dirty":true}}}}
+{"v":1,"id":"01MAYX3T10GYR339P5R5GCDQ2Q","body":{"finished":{"attempt":"01MAYWYA80Y0KCK259D1Q4Q70K","outcome":{"activation_failed":{"system":"/nix/store/00000000000000000000000000000003-nixos-system-vm-26.11","status":4}}}}}
+{"v":1,"id":"01MAYYN820Q532ACNPEEYEDS2B","body":{"started":{"action":"switch","revision":{"commit":"b81c7de05b7d4e8a9c217d4e5f6a8b9001234567","dirty":false}}}}

@@ -1,0 +1,478 @@
+//! The terminal interface: attempts on the left, one attempt on the right.
+//!
+//! Files are read when the selection changes, never while drawing, so what is
+//! on screen depends only on the fields of `Tui`.
+
+const std = @import("std");
+const core = @import("core");
+const vaxis = @import("vaxis");
+const Ids = @import("ids.zig").Ids;
+const Store = @import("store.zig").Store;
+const Short = @import("time.zig").Short;
+
+const vxfw = vaxis.vxfw;
+const Attempt = core.history.Attempt;
+const Segment = vaxis.Segment;
+
+const dim: vaxis.Style = .{ .dim = true };
+const bold: vaxis.Style = .{ .bold = true };
+const green: vaxis.Style = .{ .fg = .{ .index = 2 } };
+const red: vaxis.Style = .{ .fg = .{ .index = 1 } };
+const yellow: vaxis.Style = .{ .fg = .{ .index = 3 } };
+const accent: vaxis.Style = .{ .fg = .{ .index = 4 } };
+
+const browse_help = " j/k move   tab switch pane   w worked   b broke   u update   r reload   q quit";
+
+pub const Tui = struct {
+    store: Store,
+    /// Makes the ids of the events written here.
+    ids: *Ids,
+
+    /// Holds `attempts` and the rows made from them.
+    history_arena: std.heap.ArenaAllocator,
+    attempts: []const Attempt = &.{},
+    /// The latest check for updates, while it still applies.
+    available: ?core.available.Available = null,
+    list: vxfw.ListView = .{ .children = .{ .slice = &.{} } },
+
+    /// Holds the lines about the selected attempt.
+    details_arena: std.heap.ArenaAllocator,
+    details: vxfw.ListView = .{ .children = .{ .slice = &.{} } },
+
+    /// Takes the cursor's place while the pane is not in use, so that the text
+    /// stays put when it is.
+    details_indent: vxfw.Padding = undefined,
+
+    pane: enum { list, details } = .list,
+    /// Set while the user types a note for this verdict.
+    pending: ?core.event.Verdict = null,
+    note: vxfw.TextField,
+    /// Shown instead of the key help until the next key.
+    message: ?[]const u8 = null,
+
+    split: vxfw.SplitView = undefined,
+    list_border: vxfw.Border = undefined,
+    details_border: vxfw.Border = undefined,
+
+    pub fn create(
+        gpa: std.mem.Allocator,
+        store: Store,
+        ids: *Ids,
+    ) !*Tui {
+        const self = try gpa.create(Tui);
+        self.* = .{
+            .store = store,
+            .ids = ids,
+            .history_arena = .init(gpa),
+            .details_arena = .init(gpa),
+            .note = .init(gpa),
+        };
+        errdefer self.destroy(gpa);
+        // The widgets point at each other, so they are linked after `self`
+        // has its final address.
+        self.list_border = .{ .child = self.list.widget(), .labels = &.{.{ .text = " History ", .alignment = .top_left }} };
+        self.details_indent = .{ .child = self.details.widget(), .padding = .{ .left = 2 } };
+        self.details_border = .{ .child = self.details_indent.widget(), .labels = &.{.{ .text = " Details ", .alignment = .top_left }} };
+        self.split = .{
+            .first = self.list_border.widget(),
+            .second = self.details_border.widget(),
+            .size = .{ .first = 38 },
+            .separator = false,
+        };
+        self.note.userdata = self;
+        self.note.onSubmit = submitNote;
+        try self.reload();
+        return self;
+    }
+
+    pub fn destroy(self: *Tui, gpa: std.mem.Allocator) void {
+        self.note.deinit();
+        self.history_arena.deinit();
+        self.details_arena.deinit();
+        gpa.destroy(self);
+    }
+
+    pub fn widget(self: *Tui) vxfw.Widget {
+        return .{ .userdata = self, .eventHandler = handleEvent, .drawFn = draw };
+    }
+
+    // --- state ---
+
+    fn selected(self: *const Tui) ?usize {
+        if (self.attempts.len == 0) return null;
+        return self.attempts.len - 1 - self.list.cursor; // newest first
+    }
+
+    /// Reads the history again and keeps the same attempt selected.
+    fn reload(self: *Tui) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.history_arena.child_allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        var diagnostics: core.log.Diagnostics = .{};
+        const attempts = try self.store.attempts(a, &diagnostics);
+        const available = if (try self.store.available(a)) |value| if (value.isCurrent(attempts)) value else null else null;
+        const label = try a.create(vxfw.Border.BorderLabel);
+        label.* = .{ .alignment = .top_left, .text = if (available) |value| switch (value.result) {
+            .up_to_date => " History ",
+            .update => " History · update ready, press u ",
+            .failed => " History · update fails, press u ",
+        } else " History " };
+        const rows = try a.alloc(vxfw.Widget, attempts.len);
+        var cursor: u32 = 0;
+        const old = if (self.selected()) |i| self.attempts[i].id else null;
+        for (rows, 0..) |*row, i| {
+            const attempt = attempts[attempts.len - 1 - i];
+            row.* = try historyRow(a, attempt);
+            if (old) |id| if (id.eql(attempt.id)) {
+                cursor = @intCast(i);
+            };
+        }
+
+        self.history_arena.deinit();
+        self.history_arena = arena;
+        self.attempts = attempts;
+        self.available = available;
+        self.list_border.labels = label[0..1];
+        self.list.children = .{ .slice = rows };
+        self.list.item_count = @intCast(rows.len);
+        self.list.cursor = cursor;
+        if (rows.len > 0) self.list.ensureScroll();
+        try self.showSelected();
+    }
+
+    fn showUpdate(self: *Tui) !void {
+        const available = self.available orelse {
+            self.message = " Nothing known. Run `nixos-history check` to look for updates.";
+            return;
+        };
+        var lines = self.newDetails();
+        try describeUpdate(&lines, self.store, available);
+        self.showDetails(lines);
+    }
+
+    fn showSelected(self: *Tui) !void {
+        var lines = self.newDetails();
+        if (self.selected()) |i| {
+            try describe(&lines, self.store, self.attempts, i);
+        } else {
+            try lines.add(&.{.{ .text = "Nothing recorded yet.", .style = dim }});
+        }
+        self.showDetails(lines);
+    }
+
+    fn newDetails(self: *Tui) Lines {
+        _ = self.details_arena.reset(.retain_capacity);
+        // The rows are gone now, even if making new ones fails.
+        self.details.children = .{ .slice = &.{} };
+        self.details.item_count = 0;
+        self.details.jumpToItem(0);
+        return .{ .arena = self.details_arena.allocator() };
+    }
+
+    fn showDetails(self: *Tui, lines: Lines) void {
+        self.details.children = .{ .slice = lines.widgets.items };
+        self.details.item_count = @intCast(lines.widgets.items.len);
+        self.details.jumpToItem(0);
+    }
+
+    // --- events ---
+
+    fn handleEvent(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        const self: *Tui = @ptrCast(@alignCast(ptr));
+        const key = switch (event) {
+            .key_press => |key| key,
+            else => return,
+        };
+        if (key.matches('c', .{ .ctrl = true })) {
+            ctx.quit = true;
+            return;
+        }
+        ctx.consumeAndRedraw();
+        self.message = null;
+
+        if (self.pending != null) {
+            if (key.matches(vaxis.Key.escape, .{})) return self.closeNote(ctx);
+            // The note field gets the focus with the next frame. Keys typed
+            // before that arrive here first.
+            if (ctx.phase == .at_target) try self.note.handleEvent(ctx, event);
+            return;
+        }
+        if (key.matches('q', .{})) {
+            ctx.quit = true;
+        } else if (key.matches(vaxis.Key.tab, .{})) {
+            self.pane = switch (self.pane) {
+                .list => .details,
+                .details => .list,
+            };
+        } else if (key.matches('r', .{})) {
+            self.reload() catch |err| self.report(err);
+        } else if (key.matches('u', .{})) {
+            self.showUpdate() catch |err| self.report(err);
+        } else if (key.matches('w', .{})) {
+            try self.openNote(ctx, .good);
+        } else if (key.matches('b', .{})) {
+            try self.openNote(ctx, .bad);
+        } else {
+            try self.move(ctx, key);
+        }
+    }
+
+    fn move(self: *Tui, ctx: *vxfw.EventContext, key: vaxis.Key) !void {
+        const pane = switch (self.pane) {
+            .list => &self.list,
+            .details => &self.details,
+        };
+        const count = pane.item_count orelse 0;
+        if (count == 0) return;
+        const before = pane.cursor;
+        if (key.matches('g', .{}) or key.matches(vaxis.Key.home, .{})) {
+            pane.jumpToItem(0);
+        } else if (key.matches('G', .{}) or key.matches(vaxis.Key.end, .{})) {
+            pane.cursor = count - 1;
+            pane.ensureScroll();
+        } else {
+            try pane.handleEvent(ctx, .{ .key_press = key });
+        }
+        if (self.pane == .list and pane.cursor != before)
+            self.showSelected() catch |err| self.report(err);
+    }
+
+    fn openNote(self: *Tui, ctx: *vxfw.EventContext, verdict: core.event.Verdict) !void {
+        const i = self.selected() orelse return;
+        const outcome = self.attempts[i].outcome;
+        if (outcome == null or outcome.? != .succeeded) {
+            self.message = " Only an attempt that succeeded can be marked.";
+            return;
+        }
+        self.pending = verdict;
+        try ctx.requestFocus(self.note.widget());
+    }
+
+    fn closeNote(self: *Tui, ctx: *vxfw.EventContext) !void {
+        self.pending = null;
+        self.note.clearAndFree();
+        try ctx.requestFocus(self.widget());
+    }
+
+    fn submitNote(ptr: ?*anyopaque, ctx: *vxfw.EventContext, text: []const u8) anyerror!void {
+        const self: *Tui = @ptrCast(@alignCast(ptr.?));
+        const verdict = self.pending orelse return;
+        self.mark(verdict, text) catch |err| self.report(err);
+        try self.closeNote(ctx);
+    }
+
+    fn mark(self: *Tui, verdict: core.event.Verdict, note: []const u8) !void {
+        const i = self.selected() orelse return;
+        var scratch: std.heap.ArenaAllocator = .init(self.history_arena.child_allocator);
+        defer scratch.deinit();
+        try self.store.append(scratch.allocator(), .{
+            .id = try self.ids.next(),
+            .body = .{ .marked = .{ .attempt = self.attempts[i].id, .verdict = verdict, .note = note } },
+        });
+        try self.reload();
+    }
+
+    fn report(self: *Tui, err: anyerror) void {
+        self.message = @errorName(err);
+    }
+
+    // --- drawing ---
+
+    fn draw(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *Tui = @ptrCast(@alignCast(ptr));
+        const size = ctx.max.size();
+        self.list_border.style = if (self.pane == .list) accent else dim;
+        self.details_border.style = if (self.pane == .details) accent else dim;
+        self.details.draw_cursor = self.pane == .details;
+        self.details_indent.padding.left = if (self.pane == .details) 0 else 2;
+
+        // Borders need a few cells to draw in.
+        if (size.height < 4 or size.width < 10) return .empty(self.widget());
+
+        const children = try ctx.arena.alloc(vxfw.SubSurface, 2);
+        const panes: vxfw.Size = .{ .width = size.width, .height = size.height - 1 };
+        children[0] = .{
+            .origin = .{ .row = 0, .col = 0 },
+            .surface = try self.split.widget().draw(ctx.withConstraints(panes, .fromSize(panes))),
+        };
+        const footer: vxfw.Size = .{ .width = size.width, .height = 1 };
+        children[1] = .{
+            .origin = .{ .row = size.height - 1, .col = 0 },
+            .surface = try self.drawFooter(ctx.withConstraints(footer, .fromSize(footer))),
+        };
+        return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children };
+    }
+
+    fn drawFooter(self: *Tui, ctx: vxfw.DrawContext) !vxfw.Surface {
+        const verdict = self.pending orelse {
+            const text = try ctx.arena.create(vxfw.Text);
+            text.* = .{ .text = self.message orelse browse_help, .style = if (self.message == null) dim else yellow, .softwrap = false };
+            return text.draw(ctx);
+        };
+        const row = try ctx.arena.create(vxfw.FlexRow);
+        const prompt = try ctx.arena.create(vxfw.Text);
+        prompt.* = switch (verdict) {
+            .good => .{ .text = " It worked. Note (optional): ", .style = green, .softwrap = false },
+            .bad => .{ .text = " It broke. What happened? ", .style = red, .softwrap = false },
+        };
+        row.* = .{ .children = try ctx.arena.dupe(vxfw.FlexItem, &.{
+            .init(prompt.widget(), 0),
+            .init(self.note.widget(), 1),
+        }) };
+        return row.draw(ctx);
+    }
+};
+
+const Look = struct { icon: []const u8, text: []const u8, style: vaxis.Style };
+
+fn look(status: core.history.Status) Look {
+    return switch (status) {
+        .worked => .{ .icon = "✓", .text = "worked", .style = green },
+        .broke => .{ .icon = "!", .text = "broke something", .style = red },
+        .unjudged => .{ .icon = "○", .text = "succeeded, not marked yet", .style = .{} },
+        .build_failed => .{ .icon = "✗", .text = "build failed, nothing changed", .style = red },
+        .activation_failed => .{ .icon = "✗", .text = "built, but activation failed", .style = red },
+        .boot_entry_failed => .{ .icon = "!", .text = "running, but gone after a restart", .style = red },
+        .not_applied => .{ .icon = "–", .text = "stopped before it was applied", .style = yellow },
+        .cancelled => .{ .icon = "–", .text = "cancelled", .style = dim },
+        .no_result => .{ .icon = "?", .text = "no result: still running, or cut off", .style = yellow },
+    };
+}
+
+fn historyRow(arena: std.mem.Allocator, attempt: Attempt) !vxfw.Widget {
+    const status = look(core.history.status(attempt));
+    const generation = generationOf(attempt);
+    var lines: Lines = .{ .arena = arena };
+    try lines.add(&.{
+        .{ .text = status.icon, .style = status.style },
+        .{ .text = try lines.print(" {f}  ", .{Short{ .unix_millis = attempt.id.unixMillis() }}), .style = dim },
+        .{ .text = try lines.print("{t:<9}", .{attempt.action}) },
+        .{ .text = if (generation) |n| try lines.print("gen {d}", .{n}) else "", .style = dim },
+    });
+    return lines.widgets.items[0];
+}
+
+fn generationOf(attempt: Attempt) ?u32 {
+    return switch (attempt.outcome orelse return null) {
+        .succeeded => |s| s.generation,
+        .build_failed, .activation_failed, .boot_entry_failed, .not_applied, .cancelled => null,
+    };
+}
+
+fn describe(lines: *Lines, store: Store, attempts: []const Attempt, index: usize) !void {
+    const attempt = attempts[index];
+    const status = look(core.history.status(attempt));
+    try lines.field("Result", status.text, status.style);
+    if (core.history.status(attempt) == .not_applied and core.history.system(attempt) == null and attempt.action != .rollback)
+        try lines.field("", "The build may have failed; the tool does not say.", dim);
+    if (attempt.outcome) |outcome| switch (outcome) {
+        .build_failed => |f| try lines.field("Exit code", try lines.print("{d}", .{f.status}), .{}),
+        .activation_failed => |f| try lines.field("Exit code", try lines.print("{d}", .{f.status}), .{}),
+        .boot_entry_failed => |f| try lines.field("Exit code", try lines.print("{d}", .{f.status}), .{}),
+        .not_applied => |n| try lines.field("Exit code", try lines.print("{d}", .{n.status}), .{}),
+        .succeeded, .cancelled => {},
+    };
+    if (attempt.mark) |mark| if (mark.note.len > 0) try lines.field("Note", mark.note, .{});
+    try lines.field("When", try lines.print("{f} UTC", .{Short{ .unix_millis = attempt.id.unixMillis() }}), .{});
+    if (attempt.revision) |revision| try lines.field("Commit", try lines.print("{s}{s}", .{
+        revision.commit.short(),
+        if (revision.dirty) " plus uncommitted changes" else "",
+    }), .{});
+    const system = core.history.system(attempt) orelse return;
+    try lines.field("System", system.name(), .{});
+    try lines.add(&.{});
+
+    const previous = core.history.previousInUse(attempts, index) orelse
+        return lines.add(&.{.{ .text = "The first system in the history.", .style = dim }});
+    const before = try store.packages(lines.arena, core.history.system(previous).?);
+    const after = try store.packages(lines.arena, system);
+    if (before == null or after == null)
+        return lines.add(&.{.{ .text = "No package list was saved, so there is nothing to compare.", .style = dim }});
+
+    const changes = try core.diff.diff(lines.arena, before.?, after.?);
+    try lines.add(&.{.{
+        .text = try lines.print("{d} package changes since {f}", .{ changes.len, Short{ .unix_millis = previous.id.unixMillis() } }),
+        .style = bold,
+    }});
+    try addChanges(lines, changes);
+}
+
+fn describeUpdate(lines: *Lines, store: Store, available: core.available.Available) !void {
+    const checked = try lines.print("{f} UTC", .{Short{ .unix_millis = available.id.unixMillis() }});
+    switch (available.result) {
+        .up_to_date => try lines.field("Update", "everything is up to date", green),
+        .failed => |failed| {
+            try lines.field("Update", switch (failed.step) {
+                .update => "the newest versions could not be looked up",
+                .build => "the newest versions do not build",
+            }, red);
+            try lines.field("Exit code", try lines.print("{d}", .{failed.status}), .{});
+        },
+        .update => try lines.field("Update", "built and ready", green),
+    }
+    try lines.field("Checked", checked, .{});
+    const update = switch (available.result) {
+        .update => |update| update,
+        .up_to_date, .failed => return,
+    };
+    try lines.add(&.{});
+    const before = try store.packages(lines.arena, available.base) orelse return;
+    const after = try store.packages(lines.arena, update.system) orelse return;
+    try lines.add(&.{.{ .text = try lines.print("{d} package{s} would change", .{ update.changes, if (update.changes == 1) "" else "s" }), .style = bold }});
+    try addChanges(lines, try core.diff.diff(lines.arena, before, after));
+}
+
+fn addChanges(lines: *Lines, changes: []const core.diff.Change) !void {
+    for (changes) |change| try lines.add(switch (change.kind()) {
+        .added => &.{
+            .{ .text = "+ ", .style = green },
+            .{ .text = change.name },
+            .{ .text = try lines.versions(change.after), .style = green },
+        },
+        .removed => &.{
+            .{ .text = "- ", .style = red },
+            .{ .text = change.name },
+            .{ .text = try lines.versions(change.before), .style = red },
+        },
+        .changed => &.{
+            .{ .text = "~ ", .style = yellow },
+            .{ .text = change.name },
+            .{ .text = try lines.versions(change.before), .style = dim },
+            .{ .text = " →" },
+            .{ .text = try lines.versions(change.after) },
+        },
+    });
+}
+
+/// Collects styled lines as widgets. Everything lives in `arena`.
+const Lines = struct {
+    arena: std.mem.Allocator,
+    widgets: std.ArrayList(vxfw.Widget) = .empty,
+
+    fn add(self: *Lines, segments: []const Segment) !void {
+        const line = try self.arena.create(vxfw.RichText);
+        // An empty line still needs a space to get a height.
+        line.* = .{ .text = try self.arena.dupe(Segment, if (segments.len == 0) &.{.{ .text = " " }} else segments) };
+        try self.widgets.append(self.arena, line.widget());
+    }
+
+    fn field(self: *Lines, name: []const u8, value: []const u8, style: vaxis.Style) !void {
+        try self.add(&.{
+            .{ .text = try self.print("{s:<11}", .{name}), .style = dim },
+            .{ .text = value, .style = style },
+        });
+    }
+
+    fn print(self: Lines, comptime format: []const u8, args: anytype) ![]const u8 {
+        return std.fmt.allocPrint(self.arena, format, args);
+    }
+
+    fn versions(self: Lines, packages: []const core.package.Package) ![]const u8 {
+        var text: std.Io.Writer.Allocating = .init(self.arena);
+        for (packages, 0..) |package, i| {
+            try text.writer.writeAll(if (i == 0) " " else ", ");
+            try text.writer.writeAll(package.version);
+        }
+        return text.written();
+    }
+};

@@ -1,0 +1,231 @@
+# nixos-history
+
+A history of what you did to a NixOS machine: what worked, what broke, and
+what changed in between. Needs Zig 0.17.1.
+
+On NixOS, use it instead of `nh os` or `nixos-rebuild`:
+
+```sh
+nixos-history switch      # also: test, boot, build, rollback
+nixos-history             # browse the history
+nixos-history log         # print it
+nixos-history check       # what would an update change?
+nixos-history bisect      # which commit broke it?
+```
+
+What follows the command goes to the rebuild tool: `nixos-history switch --ask`.
+Dry runs are not recorded. The history is in `~/.local/state/nixos-history`.
+
+It is a long name to type, so give it a short one:
+`programs.zsh.shellAliases.nhi = "nixos-history";`
+
+Anywhere, to try it on the sample history (marking writes to the sample file):
+
+```sh
+zig build test
+zig build run -- --dir testdata/state
+```
+
+To install it: `zig build -Doptimize=ReleaseSafe --prefix ~/.local`
+
+| Key | Action |
+|---|---|
+| j / k or arrows | Move |
+| g / G | First / last |
+| Tab | Switch pane |
+| w / b | Mark as worked / broke, with a note |
+| u | Show the update that is ready |
+| r | Read the files again |
+| q | Quit |
+
+Times are in UTC.
+
+## Checking for updates
+
+`nixos-history check` updates and builds a **copy** of your config. It changes
+neither your repository nor the running system. It then prints what would
+change, shows it in the interface and sends a notification, once per update.
+The build is kept, so most of a real update is done already.
+
+It also builds what you have not committed yet, so a half-finished edit can make
+it fail. If your kernel is not in a binary cache, the check compiles it.
+
+It knows tack (`.tack/pins.toml`) and flakes (`flake.nix`). For anything else,
+set both commands in the config file. They run in the copy, `{dir}`. `bisect`
+uses the same `build` command:
+
+```json
+{
+  "check": {
+    "update": ["npins", "update"],
+    "build": ["nix-build", "{dir}", "--attr", "system", "--out-link", "{link}"]
+  },
+  "highlight": ["firefox", "linux", "mesa"]
+}
+```
+
+`highlight` lists the packages to name in the notification.
+
+To run it every week, with den and nh:
+
+```nix
+# Looks for updates once a week and says what they would change.
+{
+  den.aspects.update-check.homeManager =
+    { osConfig, pkgs, ... }:
+    {
+      home.packages = [ pkgs.libnotify ];
+
+      systemd.user.services.nixos-history-check = {
+        Unit.Description = "Look for NixOS updates";
+        Service = {
+          Type = "oneshot";
+          ExecStart = "%h/.local/bin/nixos-history check";
+          Environment = [
+            "PATH=/run/current-system/sw/bin:/etc/profiles/per-user/%u/bin"
+            "NH_FILE=${osConfig.environment.sessionVariables.NH_FILE}"
+            "NH_ATTRP=${osConfig.environment.sessionVariables.NH_ATTRP}"
+          ];
+        };
+      };
+
+      systemd.user.timers.nixos-history-check = {
+        Unit.Description = "Look for NixOS updates every week";
+        Timer = {
+          OnCalendar = "weekly";
+          Persistent = true; # catches up if the computer was off
+          RandomizedDelaySec = "1h";
+        };
+        Install.WantedBy = [ "timers.target" ];
+      };
+    };
+}
+```
+
+## Finding what broke
+
+Mark the attempt that broke something with `b`, and an earlier one that worked
+with `w`. Then:
+
+```sh
+nixos-history bisect
+```
+
+It takes the commit halfway between the two, builds it and switches to it. Try
+whether the problem is there, and say so:
+
+```sh
+nixos-history bisect worked   # or: broke, skip
+```
+
+After a few rounds it names the commit. 100 commits take at most 7. You can also
+name the two ends yourself: `nixos-history bisect HEAD~20 HEAD`.
+
+- Your repository is not touched: each commit is built in a clone.
+- NixOS only gets it as a `test`. A restart brings the usual system back, and so
+  does the end of the search. Use `bisect again` to go on after a restart, and
+  `bisect stop` to give up.
+- A commit that does not build is skipped. If the culprit is next to it, both
+  are named.
+- It needs a config in Git, with commits that were made before the switch. Small
+  commits give better answers.
+- A `test` does not load another kernel, so this does not find kernel problems.
+- If the culprit is a commit that updated the pins, the history shows which
+  packages it changed, but not which of them is to blame.
+
+## Other setups
+
+nixos-history never looks inside your NixOS config, so flakes, channels, tack
+or den make no difference. It only needs to know how you rebuild. By default it
+uses `nh` if that is installed, and `nixos-rebuild` if not.
+`nixos-history config` shows what it found.
+
+To run something else, create `~/.config/nixos-history/config.json`. Everything
+in it is optional:
+
+```json
+{
+  "commands": {
+    "rebuild": ["just", "{action}"],
+    "rollback": ["nixos-rebuild", "switch", "--rollback", "--sudo"]
+  },
+  "repository": "/home/me/nixos"
+}
+```
+
+- `{action}` becomes `switch`, `boot`, `test` or `build`. It is required.
+- `{link}` becomes a path where the tool should put a link to the finished
+  build, as with `--out-link`. Without it, a failed build cannot always be
+  told from a wrong password, and the history says so.
+- `repository` is where the Git commit is read. The default is
+  what `NH_OS_FLAKE`, `NH_FILE` or `NH_FLAKE` says, or else `/etc/nixos`.
+
+Not supported: rebuilding another machine (`--target-host`), and Home Manager
+on its own.
+
+## Design
+
+Nix keeps generations, but not failed builds, and it deletes old generations.
+So nixos-history keeps its own log. **Events are facts and never change; the
+state of an attempt is computed from them.**
+
+```
+bytes -> log.decode -> []Event -> history.attempts -> []Attempt -> tui
+```
+
+The core (`root.zig`) is pure: no clock, files or terminal.
+
+| File | What it does |
+|---|---|
+| `event.zig` | The types: `started`, `finished`, `marked` |
+| `log.zig` | One JSON object per line, encode and decode |
+| `history.zig` | Folds events into one record per attempt |
+| `config.zig` | The config file, and the built-in commands |
+| `bisect.zig` | The search for a broken commit |
+| `template.zig` | Commands with placeholders |
+| `available.zig` | The result of a check, and what to say about it |
+| `verdict.zig` | Decides from the evidence how an attempt ended |
+| `journal.zig` | Reads what NixOS itself logs about switches and boots |
+| `package.zig` | Turns store paths into a sorted package set |
+| `diff.zig` | Compares two package sets |
+| `store_path.zig` | A checked `/nix/store` path |
+
+Around it:
+
+| File | What it does |
+|---|---|
+| `store.zig` | Reads and appends the files in `DIR` |
+| `recorder.zig` | Runs the rebuild and collects the evidence |
+| `setup.zig` | Finds the rebuild tool and the repository |
+| `checker.zig` | Updates and builds a copy |
+| `bisector.zig` | Builds and tries the commits of a search |
+| `programs.zig` | Runs other programs |
+| `ids.zig` | Event ids from the clock and system randomness |
+| `tui.zig` | The interface, on libvaxis `vxfw` |
+| `main.zig` | The command line |
+
+## How an attempt is judged
+
+The tools exit with the same code for every kind of failure, so the recorder looks
+at the system instead:
+
+| Evidence | Result |
+|---|---|
+| The tool reports success | succeeded |
+| No build link appeared | build failed |
+| NixOS logged that the switch failed | activation failed, with NixOS's own status |
+| NixOS logged a clean switch, but the tool failed after it | running now, gone after a restart |
+| NixOS never began to switch | not applied |
+| Ctrl-C before the switch | cancelled |
+
+## Rules
+
+1. Recording never stands in the way of a rebuild. If the history cannot be
+   written, that is a warning, and the rebuild runs all the same. Only a mistake in the
+   config file stops it, because that file says what to run.
+2. `started` is written before the rebuild runs and `finished` after. If the machine
+   dies in between, the attempt shows as "no result".
+3. Append only through `Store.append`. It locks the file and removes a line
+   that was cut short.
+4. The package list of each system is saved, so that comparing still works
+   after the generation has been deleted.
