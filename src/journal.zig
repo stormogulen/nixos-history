@@ -1,9 +1,9 @@
-//! Reads the two lines NixOS itself leaves in the journal, for history from
-//! before nixos-history was installed and for finding out what was booted.
+//! Reads what NixOS itself logs when it switches.
 
 const std = @import("std");
 const StorePath = @import("store_path.zig").StorePath;
 
+/// One step of a switch, and the system it is about.
 pub const Switch = union(enum) {
     started: StorePath,
     finished: StorePath,
@@ -28,17 +28,6 @@ pub fn parseSwitch(message: []const u8) ?Switch {
     } };
 }
 
-/// Finds the system in the kernel command line, which NixOS boots with
-/// `init=/nix/store/<system>/init`. The journal keeps this line per boot.
-pub fn parseBooted(command_line: []const u8) ?StorePath {
-    var words = std.mem.tokenizeAny(u8, command_line, " \n");
-    while (words.next()) |word| {
-        const init = std.mem.cutPrefix(u8, word, "init=") orelse continue;
-        return StorePath.parseContaining(init) catch null;
-    }
-    return null;
-}
-
 const testing = std.testing;
 const system = "/nix/store/00000000000000000000000000000001-nixos-system-vm-26.11";
 
@@ -54,10 +43,4 @@ test "ignores other messages" {
     try testing.expectEqual(null, parseSwitch("Started Firefox."));
     try testing.expectEqual(null, parseSwitch("switching to system configuration /tmp/result"));
     try testing.expectEqual(null, parseSwitch("switching to system configuration " ++ system ++ " failed (status x)"));
-}
-
-test "finds the booted system" {
-    const line = "Command line: initrd=\\EFI\\nixos\\x.efi init=" ++ system ++ "/init loglevel=4";
-    try testing.expectEqualStrings(system, parseBooted(line).?.text);
-    try testing.expectEqual(null, parseBooted("BOOT_IMAGE=/vmlinuz quiet"));
 }

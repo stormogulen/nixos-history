@@ -8,6 +8,7 @@ const core = @import("core");
 const vaxis = @import("vaxis");
 const Ids = @import("ids.zig").Ids;
 const Store = @import("store.zig").Store;
+const Long = @import("time.zig").Long;
 const Short = @import("time.zig").Short;
 
 const vxfw = vaxis.vxfw;
@@ -23,6 +24,10 @@ const accent: vaxis.Style = .{ .fg = .{ .index = 4 } };
 
 const browse_help = " j/k move   tab switch pane   w worked   b broke   u update   r reload   q quit";
 
+/// In a narrower window there is only room for the pane in use.
+const both_panes_width = 70;
+
+/// The state of the interface.
 pub const Tui = struct {
     store: Store,
     /// Makes the ids of the events written here.
@@ -54,6 +59,8 @@ pub const Tui = struct {
     list_border: vxfw.Border = undefined,
     details_border: vxfw.Border = undefined,
 
+    /// Reads the history and builds the interface. Free it with `destroy`, with
+    /// the same allocator. `ids` has to outlive it.
     pub fn create(
         gpa: std.mem.Allocator,
         store: Store,
@@ -85,6 +92,7 @@ pub const Tui = struct {
         return self;
     }
 
+    /// Frees everything `create` made.
     pub fn destroy(self: *Tui, gpa: std.mem.Allocator) void {
         self.note.deinit();
         self.history_arena.deinit();
@@ -92,11 +100,12 @@ pub const Tui = struct {
         gpa.destroy(self);
     }
 
+    /// The root widget, for the libvaxis app.
     pub fn widget(self: *Tui) vxfw.Widget {
         return .{ .userdata = self, .eventHandler = handleEvent, .drawFn = draw };
     }
 
-    // --- state ---
+    // State
 
     fn selected(self: *const Tui) ?usize {
         if (self.attempts.len == 0) return null;
@@ -175,7 +184,7 @@ pub const Tui = struct {
         self.details.jumpToItem(0);
     }
 
-    // --- events ---
+    // Events
 
     fn handleEvent(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
         const self: *Tui = @ptrCast(@alignCast(ptr));
@@ -276,7 +285,7 @@ pub const Tui = struct {
         self.message = @errorName(err);
     }
 
-    // --- drawing ---
+    // Drawing
 
     fn draw(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const self: *Tui = @ptrCast(@alignCast(ptr));
@@ -291,9 +300,13 @@ pub const Tui = struct {
 
         const children = try ctx.arena.alloc(vxfw.SubSurface, 2);
         const panes: vxfw.Size = .{ .width = size.width, .height = size.height - 1 };
+        const content = if (size.width >= both_panes_width) self.split.widget() else switch (self.pane) {
+            .list => self.list_border.widget(),
+            .details => self.details_border.widget(),
+        };
         children[0] = .{
             .origin = .{ .row = 0, .col = 0 },
-            .surface = try self.split.widget().draw(ctx.withConstraints(panes, .fromSize(panes))),
+            .surface = try content.draw(ctx.withConstraints(panes, .fromSize(panes))),
         };
         const footer: vxfw.Size = .{ .width = size.width, .height = 1 };
         children[1] = .{
@@ -373,7 +386,7 @@ fn describe(lines: *Lines, store: Store, attempts: []const Attempt, index: usize
         .succeeded, .cancelled => {},
     };
     if (attempt.mark) |mark| if (mark.note.len > 0) try lines.field("Note", mark.note, .{});
-    try lines.field("When", try lines.print("{f} UTC", .{Short{ .unix_millis = attempt.id.unixMillis() }}), .{});
+    try lines.field("When", try lines.print("{f} UTC", .{Long{ .unix_millis = attempt.id.unixMillis() }}), .{});
     if (attempt.revision) |revision| try lines.field("Commit", try lines.print("{s}{s}", .{
         revision.commit.short(),
         if (revision.dirty) " plus uncommitted changes" else "",
@@ -391,14 +404,14 @@ fn describe(lines: *Lines, store: Store, attempts: []const Attempt, index: usize
 
     const changes = try core.diff.diff(lines.arena, before.?, after.?);
     try lines.add(&.{.{
-        .text = try lines.print("{d} package changes since {f}", .{ changes.len, Short{ .unix_millis = previous.id.unixMillis() } }),
+        .text = try lines.print("{d} package change{s} since {f}", .{ changes.len, if (changes.len == 1) "" else "s", Long{ .unix_millis = previous.id.unixMillis() } }),
         .style = bold,
     }});
     try addChanges(lines, changes);
 }
 
 fn describeUpdate(lines: *Lines, store: Store, available: core.available.Available) !void {
-    const checked = try lines.print("{f} UTC", .{Short{ .unix_millis = available.id.unixMillis() }});
+    const checked = try lines.print("{f} UTC", .{Long{ .unix_millis = available.id.unixMillis() }});
     switch (available.result) {
         .up_to_date => try lines.field("Update", "everything is up to date", green),
         .failed => |failed| {
@@ -476,3 +489,168 @@ const Lines = struct {
         return text.written();
     }
 };
+
+const testing = std.testing;
+
+/// The interface on a copy of the sample history, without a terminal.
+const Harness = struct {
+    tmp: testing.TmpDir,
+    ids: Ids,
+    tui: *Tui,
+
+    fn init(self: *Harness, sample: bool) !void {
+        const io = testing.io;
+        self.* = .{ .tmp = testing.tmpDir(.{}), .ids = .init(io), .tui = undefined };
+        const to = self.tmp.dir;
+        if (sample) {
+            const from = try std.Io.Dir.cwd().openDir(io, "testdata/state", .{});
+            defer from.close(io);
+            try to.createDirPath(io, "packages");
+            const files = [_][]const u8{
+                "history.jsonl",
+                "packages/00000000000000000000000000000001.txt",
+                "packages/00000000000000000000000000000002.txt",
+                "packages/00000000000000000000000000000003.txt",
+            };
+            for (files) |file| try from.copyFile(file, to, file, io, .{});
+        } else try to.writeFile(io, .{ .sub_path = "history.jsonl", .data = "" });
+        self.tui = try .create(testing.allocator, .{ .io = io, .dir = to }, &self.ids);
+    }
+
+    fn deinit(self: *Harness) void {
+        self.tui.destroy(testing.allocator);
+        self.tmp.cleanup();
+    }
+
+    fn press(self: *Harness, key: vaxis.Key) !bool {
+        var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+        defer ctx.cmds.deinit(testing.allocator);
+        try self.tui.widget().handleEvent(&ctx, .{ .key_press = key });
+        return ctx.quit;
+    }
+
+    fn typed(char: u21) vaxis.Key {
+        return .{ .codepoint = char, .text = switch (char) {
+            inline 0x20...0x7e => |c| &.{c},
+            else => null,
+        } };
+    }
+
+    /// What is on a screen of this size, as text. Lives in `arena`.
+    fn screen(self: *Harness, arena: std.mem.Allocator, width: u16, height: u16) ![]const u8 {
+        vxfw.DrawContext.init(.unicode);
+        const surface = try self.tui.widget().draw(.{
+            .arena = arena,
+            .min = .{},
+            .max = .{ .width = width, .height = height },
+            .cell_size = .{ .width = 10, .height = 20 },
+            .now = .zero,
+        });
+        var buffer: vaxis.Screen = try .init(arena, .{ .rows = height, .cols = width, .x_pixel = 0, .y_pixel = 0 });
+        const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &buffer };
+        surface.render(window, self.tui.widget());
+        var text: std.Io.Writer.Allocating = .init(arena);
+        for (buffer.buf, 1..) |cell, i| {
+            try text.writer.writeAll(cell.char.grapheme);
+            if (i % width == 0) try text.writer.writeByte('\n');
+        }
+        return text.written();
+    }
+};
+
+fn expectShown(text: []const u8, wanted: []const []const u8) !void {
+    for (wanted) |part| if (std.mem.find(u8, text, part) == null) {
+        std.debug.print("\"{s}\" is not in:\n{s}\n", .{ part, text });
+        return error.NotShown;
+    };
+}
+
+test "shows what an update changed, and marks an attempt" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var h: Harness = undefined;
+    try h.init(true);
+    defer h.deinit();
+
+    try expectShown(try h.screen(a, 100, 24), &.{ "History", "Details", "no result", "q quit" });
+    for (0..3) |_| _ = try h.press(Harness.typed('j'));
+    try expectShown(try h.screen(a, 100, 24), &.{ "broke something", "no sound after the update", "8 package changes", "firefox 146.0" });
+
+    _ = try h.press(Harness.typed('w'));
+    for ("fine") |c| _ = try h.press(Harness.typed(c));
+    try expectShown(try h.screen(a, 100, 24), &.{ "It worked.", "fine" });
+    _ = try h.press(.{ .codepoint = vaxis.Key.enter });
+    try expectShown(try h.screen(a, 100, 24), &.{ "worked", "fine", "27 Dec 2026 10:40 UTC" });
+
+    try testing.expect(try h.press(Harness.typed('q')));
+}
+
+test "shows one pane at a time in a narrow window" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var h: Harness = undefined;
+    try h.init(true);
+    defer h.deinit();
+    const list = try h.screen(a, 45, 20);
+    try expectShown(list, &.{ "History", "rollback" });
+    try testing.expectEqual(null, std.mem.find(u8, list, "Details"));
+    _ = try h.press(.{ .codepoint = vaxis.Key.tab });
+    const details = try h.screen(a, 45, 20);
+    try expectShown(details, &.{ "Details", "Result" });
+    try testing.expectEqual(null, std.mem.find(u8, details, "History"));
+}
+
+test "can be made any size while scrolled down" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var h: Harness = undefined;
+    try h.init(true);
+    defer h.deinit();
+    for ("jjj") |c| _ = try h.press(Harness.typed(c));
+    _ = try h.press(.{ .codepoint = vaxis.Key.tab });
+    for (1..121) |width| for ([_]u16{ 1, 4, 10, 30 }) |height| {
+        _ = try h.press(Harness.typed('g'));
+        _ = try h.screen(arena.allocator(), 100, 10);
+        _ = try h.press(Harness.typed('G'));
+        _ = try h.screen(arena.allocator(), 100, 10);
+        _ = try h.screen(arena.allocator(), @intCast(width), height);
+        _ = arena.reset(.retain_capacity);
+    };
+}
+
+test "an empty history can be browsed too" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var h: Harness = undefined;
+    try h.init(false);
+    defer h.deinit();
+    for ("jkgGwbur") |c| _ = try h.press(Harness.typed(c));
+    _ = try h.press(.{ .codepoint = vaxis.Key.tab });
+    for ("jkgGwb") |c| _ = try h.press(Harness.typed(c));
+    try expectShown(try h.screen(arena.allocator(), 80, 24), &.{"Nothing recorded yet."});
+}
+
+test "survives any keys in a window of any size" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var h: Harness = undefined;
+    try h.init(true);
+    defer h.deinit();
+    var prng: std.Random.DefaultPrng = .init(1);
+    const random = prng.random();
+    const special = [_]u21{ vaxis.Key.tab, vaxis.Key.enter, vaxis.Key.escape, vaxis.Key.up, vaxis.Key.down, vaxis.Key.home, vaxis.Key.end, vaxis.Key.backspace, vaxis.Key.page_down, vaxis.Key.page_up };
+    const letters = "jjkkgGwbur xq";
+
+    for (0..1_000) |i| {
+        defer _ = arena.reset(.retain_capacity);
+        errdefer std.debug.print("step {d}\n", .{i});
+        _ = try h.press(if (random.boolean())
+            Harness.typed(letters[random.uintLessThan(usize, letters.len)])
+        else
+            .{ .codepoint = special[random.uintLessThan(usize, special.len)] });
+        _ = try h.screen(arena.allocator(), random.intRangeAtMost(u16, 1, 120), random.intRangeAtMost(u16, 1, 40));
+        if (h.tui.selected()) |s| try testing.expect(s < h.tui.attempts.len);
+    }
+}

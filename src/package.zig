@@ -1,6 +1,9 @@
+//! Takes package names and versions out of store paths.
+
 const std = @import("std");
 const StorePath = @import("store_path.zig").StorePath;
 
+/// A package and its version. Borrows the text it came from.
 pub const Package = struct {
     name: []const u8,
     version: []const u8,
@@ -26,6 +29,7 @@ pub const Package = struct {
         return text;
     }
 
+    /// Sorts by name and then by version.
     pub fn lessThan(_: void, a: Package, b: Package) bool {
         return switch (std.mem.order(u8, a.name, b.name)) {
             .lt => true,
@@ -34,6 +38,7 @@ pub const Package = struct {
         };
     }
 
+    /// The same name and the same version.
     pub fn eql(a: Package, b: Package) bool {
         return std.mem.eql(u8, a.name, b.name) and std.mem.eql(u8, a.version, b.version);
     }

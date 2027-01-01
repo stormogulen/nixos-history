@@ -13,5 +13,5 @@
             .hash = "zid-0.4.0-BE7SizqZBAAVPi5QqpLhhiICznxJtsCHhT78avzUYHik",
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "testdata", "README.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "testdata", "README.md", "CHANGELOG.md", "LICENSE" },
 }

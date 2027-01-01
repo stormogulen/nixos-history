@@ -7,8 +7,10 @@ const event = @import("event.zig");
 const history = @import("history.zig");
 const StorePath = @import("store_path.zig").StorePath;
 
+/// The format of the saved result.
 pub const version = 1;
 
+/// The result of one check, as it is saved.
 pub const Available = struct {
     v: u32 = version,
     /// Says when the check was made.
@@ -17,6 +19,7 @@ pub const Available = struct {
     base: StorePath,
     result: Result,
 
+    /// Writes it as one line of JSON.
     pub fn encode(self: Available, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try std.json.Stringify.value(self, .{}, writer);
         try writer.writeByte('\n');
@@ -31,19 +34,24 @@ pub const Available = struct {
         return if (value.v == version) value else null;
     }
 
-    /// False once another system is in use, as the comparison is then wrong.
+    /// False once another system was put in use after the check, as the
+    /// comparison is then wrong. What was in use before it says nothing: the
+    /// running system may have come from a tool that records no history.
     pub fn isCurrent(self: Available, attempts: []const history.Attempt) bool {
         const latest = history.previousInUse(attempts, attempts.len) orelse return true;
+        if (latest.id.unixMillis() < self.id.unixMillis()) return true;
         return history.system(latest).?.eql(self.base);
     }
 };
 
+/// What the check found.
 pub const Result = union(enum) {
     up_to_date,
     update: struct { system: StorePath, changes: usize },
     failed: struct { step: Step, status: u8 },
 };
 
+/// The two steps of a check. Either can fail.
 pub const Step = enum { update, build };
 
 /// Whether to tell the user. Saying the same thing every week teaches people
@@ -57,8 +65,11 @@ pub fn isNews(previous: ?Available, now: Available) bool {
     };
 }
 
+/// What to tell the user.
 pub const Message = struct { title: []const u8, body: []const u8 };
 
+/// Puts the result in words. `highlight` lists the packages to name. The text
+/// lives in `arena`.
 pub fn message(arena: std.mem.Allocator, result: Result, changes: []const diff.Change, highlight: []const []const u8) error{OutOfMemory}!Message {
     return switch (result) {
         .up_to_date => .{ .title = "Everything is up to date", .body = "" },
@@ -153,4 +164,7 @@ test "is out of date once another system is in use" {
     const in_use = [_]history.Attempt{.{ .id = update.id, .action = .@"switch", .revision = null, .outcome = .{ .succeeded = .{ .system = b_system } } }};
     try testing.expect(update.isCurrent(&.{}));
     try testing.expect(!update.isCurrent(&in_use));
+    var later = update;
+    later.id = event.Id.parse("01KD900000000000000000000A") catch unreachable;
+    try testing.expect(later.isCurrent(&in_use));
 }

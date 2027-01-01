@@ -7,6 +7,7 @@ const event = @import("event.zig");
 const journal = @import("journal.zig");
 const StorePath = @import("store_path.zig").StorePath;
 
+/// What the recorder saw.
 pub const Evidence = struct {
     action: event.Action,
     exit: Exit,
@@ -21,6 +22,7 @@ pub const Evidence = struct {
     journal: []const journal.Switch,
 };
 
+/// What the build left behind.
 pub const Built = union(enum) {
     /// The tool cannot tell.
     unknown,
@@ -35,23 +37,27 @@ pub const Built = union(enum) {
     }
 };
 
+/// How a program ended.
 pub const Exit = union(enum) {
     code: u8,
-    /// Ended by a signal, such as Ctrl-C.
-    signal,
+    /// Stopped with Ctrl-C.
+    interrupted,
 };
 
+/// What a program that stops for Ctrl-C exits with, by custom.
+pub const interrupted_code = 130;
+
+/// Why there is no outcome.
 pub const Error = error{
     /// It claims success, but there is no system to show for it.
     NoSystem,
 };
 
+/// Weighs the evidence.
 pub fn outcome(evidence: Evidence) Error!event.Outcome {
-    // Ctrl-C reaches a program either as a signal or as this exit code.
-    const interrupted = 130;
     const status: u8 = switch (evidence.exit) {
         .code => |code| code,
-        .signal => interrupted,
+        .interrupted => interrupted_code,
     };
     if (status == 0) return .{ .succeeded = .{
         .system = switch (evidence.action) {
@@ -71,7 +77,7 @@ pub fn outcome(evidence: Evidence) Error!event.Outcome {
         .failed => |failed| return .{ .activation_failed = .{ .system = failed.system, .status = failed.status } },
         .switched => |system| return .{ .boot_entry_failed = .{ .system = system, .status = status } },
     }
-    if (status == interrupted) return .cancelled;
+    if (status == interrupted_code) return .cancelled;
     if (evidence.built == .nothing or evidence.action == .build) return .{ .build_failed = .{ .status = status } };
     return .{ .not_applied = .{ .system = evidence.built.path(), .status = status } };
 }
@@ -85,8 +91,10 @@ const Progress = union(enum) {
 
 /// How far NixOS came with the switch. The journal is the best witness, as it
 /// has the real status. Without access to it, a changed system shows at least
-/// that the switch had begun.
+/// that the switch had begun. Without a finished build there was nothing to
+/// switch to, so whatever was logged is about something else.
 fn progress(evidence: Evidence, status: u8) Progress {
+    if (evidence.built == .nothing or evidence.action == .build) return .not_begun;
     if (evidence.journal.len > 0) return switch (evidence.journal[evidence.journal.len - 1]) {
         .failed => |failed| .{ .failed = .{ .system = failed.system, .status = failed.status } },
         .started => |system| .{ .failed = .{ .system = system, .status = status } },
@@ -138,6 +146,13 @@ test "nothing built means the build failed" {
     try testing.expectEqual(1, (try outcome(with(.{ .exit = Exit{ .code = 1 }, .built = Built.nothing }))).build_failed.status);
 }
 
+test "a switch that was logged is not about a build that made nothing" {
+    const entries = [_]journal.Switch{ .{ .started = old }, .{ .finished = old } };
+    const failed = with(.{ .exit = Exit{ .code = 1 }, .built = Built.nothing, .journal = &entries, .current_after = new });
+    try testing.expectEqual(1, (try outcome(failed)).build_failed.status);
+    try testing.expectEqual(1, (try outcome(with(.{ .exit = Exit{ .code = 1 }, .action = .build, .journal = &entries }))).build_failed.status);
+}
+
 test "a failed switch gets its status from the journal" {
     const entries = [_]journal.Switch{ .{ .started = new }, .{ .failed = .{ .system = new, .status = 4 } } };
     const result = (try outcome(with(.{ .exit = Exit{ .code = 1 }, .journal = &entries }))).activation_failed;
@@ -164,10 +179,10 @@ test "a failure after a clean switch means the boot menu is out of date" {
 }
 
 test "Ctrl-C cancels, unless NixOS had begun to switch" {
-    try testing.expectEqual(.cancelled, std.meta.activeTag(try outcome(with(.{ .exit = Exit.signal, .built = Built.nothing }))));
+    try testing.expectEqual(.cancelled, std.meta.activeTag(try outcome(with(.{ .exit = Exit.interrupted, .built = Built.nothing }))));
     try testing.expectEqual(.cancelled, std.meta.activeTag(try outcome(with(.{ .exit = Exit{ .code = 130 } }))));
     const entries = [_]journal.Switch{.{ .started = new }};
-    try testing.expectEqual(130, (try outcome(with(.{ .exit = Exit.signal, .journal = &entries }))).activation_failed.status);
+    try testing.expectEqual(130, (try outcome(with(.{ .exit = Exit.interrupted, .journal = &entries }))).activation_failed.status);
 }
 
 test "a tool that cannot show what it built" {

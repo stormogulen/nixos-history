@@ -14,6 +14,9 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "zid", .module = zid }},
     });
 
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", @import("build.zig.zon").version);
+
     const main = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -22,6 +25,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "core", .module = core },
             .{ .name = "vaxis", .module = vaxis },
             .{ .name = "zid", .module = zid },
+            .{ .name = "build_options", .module = options.createModule() },
         },
     });
     const exe = b.addExecutable(.{ .name = "nixos-history", .root_module = main });

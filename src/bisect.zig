@@ -6,6 +6,7 @@ const event = @import("event.zig");
 const history = @import("history.zig");
 const Commit = event.Commit;
 
+/// How it went with one commit.
 pub const Verdict = enum {
     worked,
     broke,
@@ -13,6 +14,7 @@ pub const Verdict = enum {
     skip,
 };
 
+/// What to do next.
 pub const Next = union(enum) {
     /// Test this candidate.
     candidate: usize,
@@ -22,6 +24,7 @@ pub const Next = union(enum) {
     one_of: struct { first: usize, last: usize },
 };
 
+/// `Contradiction`: an older commit broke and a newer one works.
 pub const Error = error{Contradiction};
 
 /// `verdicts` has one entry per candidate, oldest first, and null for those
@@ -80,13 +83,17 @@ pub const Session = struct {
     commits: []const Commit,
     verdicts: []const ?Verdict,
 
+    /// The format of the saved search.
     pub const version = 1;
 
+    /// Writes it as one line of JSON.
     pub fn encode(self: Session, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try std.json.Stringify.value(self, .{}, writer);
         try writer.writeByte('\n');
     }
 
+    /// Reads what `encode` wrote. `InvalidSession` if it is damaged or from
+    /// another version. The result lives in `arena`.
     pub fn decode(arena: std.mem.Allocator, text: []const u8) error{ OutOfMemory, InvalidSession }!Session {
         const session = std.json.parseFromSliceLeaky(Session, arena, text, .{ .allocate = .alloc_always }) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSession;
@@ -96,6 +103,7 @@ pub const Session = struct {
 
     /// The same search with one more answer.
     pub fn with(self: Session, arena: std.mem.Allocator, index: usize, verdict: Verdict) error{OutOfMemory}!Session {
+        std.debug.assert(self.verdicts[index] == null); // nothing is tested twice
         const verdicts = try arena.dupe(?Verdict, self.verdicts);
         verdicts[index] = verdict;
         var result = self;
@@ -104,8 +112,10 @@ pub const Session = struct {
     }
 };
 
+/// The two commits to search between.
 pub const Ends = struct { worked: Commit, broke: Commit };
 
+/// Why the history does not say where to search.
 pub const EndsError = error{
     NothingBroke,
     NothingWorkedBefore,

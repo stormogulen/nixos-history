@@ -1,3 +1,5 @@
+//! The command line: reads the arguments, does what they say and prints errors.
+
 const std = @import("std");
 const core = @import("core");
 const vaxis = @import("vaxis");
@@ -6,9 +8,10 @@ const resolve = @import("bisector.zig").resolve;
 const Checker = @import("checker.zig").Checker;
 const Ids = @import("ids.zig").Ids;
 const Recorder = @import("recorder.zig").Recorder;
+const onlyTalks = @import("recorder.zig").onlyTalks;
 const Setup = @import("setup.zig").Setup;
 const Store = @import("store.zig").Store;
-const Short = @import("time.zig").Short;
+const Long = @import("time.zig").Long;
 const Tui = @import("tui.zig").Tui;
 
 const usage =
@@ -26,6 +29,7 @@ const usage =
     \\  bisect worked, broke, skip          say how the commit under test went
     \\  bisect again, stop                  go on after a restart, or give up
     \\  config                              show which commands will run
+    \\  --help, --version
     \\
     \\The history is in DIR, or else in ~/.local/state/nixos-history. Settings, if
     \\you need any, are in ~/.config/nixos-history/config.json.
@@ -41,9 +45,12 @@ const Command = union(enum) {
     check,
     bisect: Bisect,
     config,
-    record: struct { action: core.event.Action, args: []const []const u8 },
+    record: Record,
     help,
+    version,
 };
+
+const Record = struct { action: core.event.Action, args: []const []const u8 };
 
 const Bisect = union(enum) {
     start: ?struct { worked: []const u8, broke: []const u8 },
@@ -84,7 +91,8 @@ const Arguments = struct {
         if (std.mem.eql(u8, rest[0], "log")) return .{ .dir = dir, .command = .log };
         if (std.mem.eql(u8, rest[0], "check")) return .{ .dir = dir, .command = .check };
         if (std.mem.eql(u8, rest[0], "config")) return .{ .dir = dir, .command = .config };
-        if (std.mem.eql(u8, rest[0], "--help")) return .{ .dir = dir, .command = .help };
+        for ([_][]const u8{ "--help", "-h", "help" }) |word| if (std.mem.eql(u8, rest[0], word)) return .{ .dir = dir, .command = .help };
+        if (std.mem.eql(u8, rest[0], "--version")) return .{ .dir = dir, .command = .version };
         return null;
     }
 };
@@ -96,38 +104,37 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print(usage, .{});
         return 2;
     };
-    if (arguments.command == .help) {
-        std.debug.print(usage, .{});
+    // These need no history, so they also work where there is none.
+    if (arguments.command == .help or arguments.command == .version) {
+        const text = if (arguments.command == .help) usage else "nixos-history " ++ @import("build_options").version ++ "\n";
+        try std.Io.File.stdout().writeStreamingAll(init.io, text);
         return 0;
     }
 
     const path = arguments.dir orelse try defaultDir(arena, init.environ_map);
-    var store = (if (arguments.dir == null) Store.openOrCreate(init.io, path) else Store.open(init.io, path)) catch |err|
-        std.process.fatal("{s}: {t}", .{ path, err });
-    defer store.close();
+    if (arguments.command == .config) {
+        const setup: Setup = try .load(init.io, arena, init.environ_map);
+        try setup.print(init.io, arena, path orelse "(unknown, as HOME is not set)");
+        return 0;
+    }
     var ids: Ids = .init(init.io);
+    var opened = openStore(init.io, arguments.dir, path);
+    defer if (opened) |*store| store.close() else |_| {};
+    if (arguments.command == .record) return rebuild(init, arguments.command.record, opened, path, &ids);
 
+    const store = opened catch |err| switch (err) {
+        error.HomeNotSet => std.process.fatal("HOME is not set, so use --dir", .{}),
+        else => std.process.fatal("{s}: {t}", .{ path.?, err }),
+    };
     switch (arguments.command) {
-        .config => {
-            const setup: Setup = try .load(init.io, arena, init.environ_map);
-            try setup.print(init.io, arena, path);
-            return 0;
+        .check => {
+            const lock = lockOrExit(store, "check.lock", "check");
+            defer lock.close(init.io);
+            return check(init.io, arena, try .load(init.io, arena, init.environ_map), store, &ids);
         },
-        .record => |record| {
-            const setup: Setup = try .load(init.io, arena, init.environ_map);
-            const recorder: Recorder = .{
-                .io = init.io,
-                .arena = arena,
-                .store = store,
-                .store_path = path,
-                .commands = setup.commands,
-                .repository = setup.repository,
-                .ids = &ids,
-            };
-            return recorder.run(record.action, record.args) catch |err| std.process.fatal("the rebuild command did not start: {t}", .{err});
-        },
-        .check => return check(init.io, arena, try .load(init.io, arena, init.environ_map), store, &ids),
         .bisect => |what| {
+            const lock = lockOrExit(store, "bisect.lock", "bisect");
+            defer lock.close(init.io);
             bisect(init.io, arena, try .load(init.io, arena, init.environ_map), store, what) catch |err|
                 std.process.fatal("{s}", .{explain(err)});
             return 0;
@@ -137,12 +144,58 @@ pub fn main(init: std.process.Init) !u8 {
             // gives a readable error.
             var diagnostics: core.log.Diagnostics = .{};
             const attempts = store.attempts(arena, &diagnostics) catch |err|
-                std.process.fatal("{s}/history.jsonl, line {d}: {t}", .{ path, diagnostics.line, err });
-            if (arguments.command == .log) try print(init.io, attempts) else try browse(init, store, &ids);
+                std.process.fatal("{s}/history.jsonl, line {d}: {t}", .{ path.?, diagnostics.line, err });
+            if (arguments.command == .log) try printLog(init.io, attempts) else try browse(init, store, &ids);
             return 0;
         },
-        .help => unreachable,
+        .config, .record, .help, .version => unreachable, // done above
     }
+}
+
+/// `path` is null when there is no home directory to put the history in.
+fn openStore(io: std.Io, chosen: ?[]const u8, path: ?[]const u8) !Store {
+    if (chosen) |dir| return .open(io, dir);
+    return .openOrCreate(io, path orelse return error.HomeNotSet);
+}
+
+/// A rebuild goes on whatever happens to the history.
+fn rebuild(init: std.process.Init, record: Record, opened: anyerror!Store, path: ?[]const u8, ids: *Ids) !u8 {
+    const arena = init.arena.allocator();
+    const setup: Setup = try .load(init.io, arena, init.environ_map);
+    const recorder: Recorder = .{
+        .io = init.io,
+        .arena = arena,
+        .commands = setup.commands,
+        .repository = setup.repository,
+        .ids = ids,
+    };
+    if (!onlyTalks(record.args)) {
+        if (openAndLock(opened)) |to| {
+            defer to.lock.close(init.io);
+            return recorder.record(.{ .store = to.store, .path = path.? }, record.action, record.args);
+        } else |err| switch (err) {
+            error.WouldBlock => std.log.warn("another rebuild is being recorded, so this one is not", .{}),
+            else => std.log.warn("this rebuild is not recorded, as the history cannot be opened: {t}", .{err}),
+        }
+    }
+    const chosen = init.environ_map.get("TMPDIR") orelse "";
+    const temporary = if (chosen.len > 0) chosen else "/tmp";
+    const id = try ids.next(); // so that nobody can guess the name
+    const link = try std.fmt.allocPrint(arena, "{s}/nixos-history-{s}", .{ temporary, &id.ulid.toString() });
+    return recorder.runOnly(record.action, record.args, link);
+}
+
+fn openAndLock(opened: anyerror!Store) !struct { store: Store, lock: std.Io.File } {
+    const store = try opened;
+    return .{ .store = store, .lock = try store.lock("rebuild.lock") };
+}
+
+/// Two at a time would delete each other's files.
+fn lockOrExit(store: Store, name: []const u8, what: []const u8) std.Io.File {
+    return store.lock(name) catch |err| switch (err) {
+        error.WouldBlock => std.process.fatal("another {s} is running", .{what}),
+        else => std.process.fatal("{s}: {t}", .{ name, err }),
+    };
 }
 
 fn check(io: std.Io, arena: std.mem.Allocator, setup: Setup, store: Store, ids: *Ids) !u8 {
@@ -157,7 +210,10 @@ fn check(io: std.Io, arena: std.mem.Allocator, setup: Setup, store: Store, ids: 
         .highlight = setup.highlight,
         .ids = ids,
     };
-    const report = checker.run() catch |err| std.process.fatal("the check stopped: {t}", .{err});
+    const report = checker.check() catch |err| switch (err) {
+        error.Interrupted => return core.verdict.interrupted_code,
+        else => std.process.fatal("the check stopped: {t}", .{err}),
+    };
     var buffer: [1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &buffer);
     try stdout.interface.print("{s}\n{s}{s}", .{ report.message.title, report.message.body, if (report.message.body.len > 0) "\n" else "" });
@@ -173,7 +229,7 @@ fn bisect(io: std.Io, arena: std.mem.Allocator, setup: Setup, store: Store, what
         .arena = arena,
         .store = store,
         .store_path = try store.dir.realPathFileAlloc(io, ".", arena),
-        .build = (setup.check orelse return error.UnknownBuild).build,
+        .build = if (setup.check) |c| c.build else null,
         .out = &stdout.interface,
     };
     // Also what led up to an error is worth reading.
@@ -201,12 +257,16 @@ fn explain(err: anyerror) []const u8 {
         error.NothingBroke => "nothing is marked as broken. Press b on the attempt that broke something, or name two commits",
         error.NothingWorkedBefore => "nothing before it is marked as working. Press w on the last attempt that worked, or name two commits",
         error.NoCommit => "one of the two marked attempts was not built from a clean commit. Name two commits instead",
-        error.SameCommit => "both marked attempts were built from the same commit, so the config did not break it",
+        error.SameCommit => "it worked and broke with the same commit, so the config did not break it",
         error.CommitsNotInLine => "the commit that worked does not come before the one that broke",
         error.UnknownCommit => "there is no such commit in the repository",
         error.AlreadySearching => "a search is under way. Say worked, broke or skip, or use stop to give up",
         error.NotSearching => "no search is under way",
         error.Contradiction => "an older commit broke and a newer one worked, so the problem comes and goes. The search is over",
+        error.NotSwitched => "NixOS did not switch to it, so there is nothing to try yet. Use again to try once more, or stop to give up",
+        error.NothingRan => "the commit under test has not run yet. Use again to start it",
+        error.InvalidSession => "the saved search is damaged. Use stop to give up",
+        error.CommandFailed => "git did not do what was asked of it; it says why above",
         error.Interrupted => "interrupted. Use again to go on, or stop to give up",
         error.UnknownBuild => "it is not clear how to build this config; see \"check\" in the README",
         error.UnknownRepository => "the repository is not known; see the README",
@@ -214,10 +274,11 @@ fn explain(err: anyerror) []const u8 {
     };
 }
 
-fn defaultDir(arena: std.mem.Allocator, environ: *const std.process.Environ.Map) ![]const u8 {
-    if (environ.get("XDG_STATE_HOME")) |state| if (state.len > 0) return std.fs.path.join(arena, &.{ state, "nixos-history" });
-    const home = environ.get("HOME") orelse std.process.fatal("HOME is not set, so use --dir", .{});
-    return std.fs.path.join(arena, &.{ home, ".local/state/nixos-history" });
+/// Null when there is no home directory.
+fn defaultDir(arena: std.mem.Allocator, environ: *const std.process.Environ.Map) error{OutOfMemory}!?[]const u8 {
+    if (environ.get("XDG_STATE_HOME")) |state| if (state.len > 0) return try std.fs.path.join(arena, &.{ state, "nixos-history" });
+    const home = environ.get("HOME") orelse return null;
+    return try std.fs.path.join(arena, &.{ home, ".local/state/nixos-history" });
 }
 
 fn browse(init: std.process.Init, store: Store, ids: *Ids) !void {
@@ -230,14 +291,21 @@ fn browse(init: std.process.Init, store: Store, ids: *Ids) !void {
     try app.run(tui.widget(), .{});
 }
 
-fn print(io: std.Io, attempts: []const core.history.Attempt) !void {
+fn printLog(io: std.Io, attempts: []const core.history.Attempt) !void {
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &buffer);
-    const out = &stdout.interface;
+    writeLog(&stdout.interface, attempts) catch |err| {
+        // `log | head` has seen enough, which is not an error.
+        const cause = stdout.err orelse return err;
+        if (cause != error.BrokenPipe) std.process.fatal("the history was not printed: {t}", .{cause});
+    };
+}
+
+fn writeLog(out: *std.Io.Writer, attempts: []const core.history.Attempt) std.Io.Writer.Error!void {
     var newest_first = std.mem.reverseIterator(attempts);
     while (newest_first.next()) |attempt| {
         try out.print("{f}  {t:<8}  {t}", .{
-            Short{ .unix_millis = attempt.id.unixMillis() },
+            Long{ .unix_millis = attempt.id.unixMillis() },
             attempt.action,
             core.history.status(attempt),
         });
@@ -254,6 +322,7 @@ test "arguments" {
     const record = parse(&.{ "switch", "--ask", "--dir" }).?.command.record;
     try std.testing.expectEqual(.@"switch", record.action);
     try std.testing.expectEqual(2, record.args.len);
+    try std.testing.expectEqual(.help, std.meta.activeTag(parse(&.{"-h"}).?.command));
     for ([_][]const []const u8{ &.{"--dir"}, &.{"swich"}, &.{ "log", "x" }, &.{ "bisect", "god" }, &.{ "bisect", "a", "b", "c" } }) |bad|
         try std.testing.expectEqual(null, parse(bad));
 }
@@ -261,6 +330,7 @@ test "arguments" {
 test {
     _ = @import("bisector.zig");
     _ = @import("checker.zig");
+    _ = @import("programs.zig");
     _ = @import("recorder.zig");
     _ = @import("setup.zig");
     _ = @import("store.zig");

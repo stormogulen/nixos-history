@@ -7,6 +7,7 @@ const Commands = core.config.Commands;
 const Directory = core.config.Directory;
 const Environ = std.process.Environ.Map;
 
+/// How to rebuild and check here.
 pub const Setup = struct {
     commands: Commands,
     repository: ?Directory,
@@ -29,6 +30,7 @@ pub const Setup = struct {
         };
     }
 
+    /// Prints what `nixos-history config` shows.
     pub fn print(self: Setup, io: std.Io, arena: std.mem.Allocator, history: []const u8) !void {
         var buffer: [1024]u8 = undefined;
         var stdout = std.Io.File.stdout().writer(io, &buffer);
@@ -47,18 +49,23 @@ pub const Setup = struct {
 
 fn detectCheck(io: std.Io, arena: std.mem.Allocator, environ: *const Environ, repository: Directory) !?core.config.Check {
     var host: [std.posix.HOST_NAME_MAX]u8 = undefined;
-    const file = environ.get("NH_FILE");
-    // NH_FILE says what to build only if it is a file in this repository.
-    const inside = if (file) |f| std.mem.eql(u8, std.fs.path.dirname(f) orelse "", repository.path) else false;
     return core.config.Check.detect(arena, .{
         .tack = try exists(io, arena, repository, ".tack/pins.toml"),
         .flake = try exists(io, arena, repository, "flake.nix"),
-        .file = if (inside) std.fs.path.basename(file.?) else null,
+        .file = if (environ.get("NH_FILE")) |file| within(repository, file) else null,
         .attribute = environ.get("NH_ATTRP"),
         .host = try std.posix.gethostname(&host),
     });
 }
 
+/// The path of a file as seen from the repository. Null if it is elsewhere, and
+/// then says nothing about how to build this config.
+fn within(repository: Directory, file: []const u8) ?[]const u8 {
+    const rest = std.mem.cutPrefix(u8, file, repository.path) orelse return null;
+    return std.mem.cutPrefix(u8, rest, "/");
+}
+
+/// A file that cannot be read is of no use, so it counts as missing.
 fn exists(io: std.Io, arena: std.mem.Allocator, dir: Directory, name: []const u8) !bool {
     std.Io.Dir.cwd().access(io, try std.fs.path.join(arena, &.{ dir.path, name }), .{}) catch return false;
     return true;
@@ -109,4 +116,11 @@ test "finds the repository in the environment" {
     try std.testing.expectEqualStrings("/home/me/nixos", findRepository(&environ).?.path);
     try environ.put("NH_OS_FLAKE", "/home/me/flake#pc");
     try std.testing.expectEqualStrings("/home/me/flake", findRepository(&environ).?.path);
+}
+
+test "a file says how to build only if it is in the repository" {
+    const repository: Directory = .{ .path = "/home/me/nixos" };
+    try std.testing.expectEqualStrings("default.nix", within(repository, "/home/me/nixos/default.nix").?);
+    try std.testing.expectEqualStrings("hosts/pc.nix", within(repository, "/home/me/nixos/hosts/pc.nix").?);
+    try std.testing.expectEqual(null, within(repository, "/home/me/nixos-old/default.nix"));
 }

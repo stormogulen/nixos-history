@@ -1,3 +1,5 @@
+//! Paths such as `/nix/store/<hash>-firefox-146.0`.
+
 const std = @import("std");
 const json = @import("json.zig");
 
@@ -5,12 +7,16 @@ const json = @import("json.zig");
 pub const StorePath = struct {
     text: []const u8,
 
+    /// Where Nix keeps everything.
     pub const prefix = "/nix/store/";
+    /// The number of characters in the hash.
     pub const hash_len = 32;
     const max_name_len = 211;
 
+    /// It is not a path directly below /nix/store.
     pub const ParseError = error{InvalidStorePath};
 
+    /// Checks the path. The result borrows `text`.
     pub fn parse(text: []const u8) ParseError!StorePath {
         if (!std.mem.startsWith(u8, text, prefix)) return error.InvalidStorePath;
         const base = text[prefix.len..];
@@ -22,36 +28,33 @@ pub const StorePath = struct {
         return .{ .text = text };
     }
 
-    /// Accepts a path inside a store path too, and drops the rest:
-    /// `/nix/store/<hash>-system/init` gives `/nix/store/<hash>-system`.
-    pub fn parseContaining(text: []const u8) ParseError!StorePath {
-        if (!std.mem.startsWith(u8, text, prefix)) return error.InvalidStorePath;
-        const end = std.mem.findScalarPos(u8, text, prefix.len, '/') orelse text.len;
-        return parse(text[0..end]);
-    }
-
     /// Kept as text: Nix's own base32 packs the bits in reverse order, and
     /// people search for hashes exactly as Nix prints them.
     pub fn hash(self: StorePath) []const u8 {
         return self.text[prefix.len..][0..hash_len];
     }
 
+    /// What comes after the hash, such as `firefox-146.0`.
     pub fn name(self: StorePath) []const u8 {
         return self.text[prefix.len + hash_len + 1 ..];
     }
 
+    /// Whether they are the same path.
     pub fn eql(self: StorePath, other: StorePath) bool {
         return std.mem.eql(u8, self.text, other.text);
     }
 
+    /// Prints the path with `{f}`.
     pub fn format(self: StorePath, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.writeAll(self.text);
     }
 
+    /// Lets `std.json` write it as a string.
     pub fn jsonStringify(self: StorePath, writer: anytype) !void {
         try writer.write(self.text);
     }
 
+    /// Lets `std.json` read it, with the same checks as `parse`.
     pub fn jsonParse(arena: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !StorePath {
         return json.parseString(StorePath, arena, source, options);
     }
@@ -94,9 +97,4 @@ test "rejects what is not a store path" {
         example ++ " ",
     };
     for (bad) |text| try testing.expectError(error.InvalidStorePath, StorePath.parse(text));
-}
-
-test "finds the store path a file belongs to" {
-    const path = try StorePath.parseContaining(example ++ "/bin/firefox");
-    try testing.expectEqualStrings(example, path.text);
 }

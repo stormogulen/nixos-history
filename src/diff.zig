@@ -1,3 +1,5 @@
+//! Compares the packages of two systems.
+
 const std = @import("std");
 const package = @import("package.zig");
 const Package = package.Package;
@@ -11,8 +13,10 @@ pub const Change = struct {
     before: []const Package,
     after: []const Package,
 
+    /// The three kinds of change.
     pub const Kind = enum { added, removed, changed };
 
+    /// Which kind this is.
     pub fn kind(self: Change) Kind {
         if (self.before.len == 0) return .added;
         if (self.after.len == 0) return .removed;
@@ -23,6 +27,9 @@ pub const Change = struct {
 /// Changes sorted by name. A package that was rebuilt with the same version
 /// is not listed. The result borrows from both sets.
 pub fn diff(arena: std.mem.Allocator, before: PackageSet, after: PackageSet) error{OutOfMemory}![]const Change {
+    if (std.debug.runtime_safety) {
+        for ([_]PackageSet{ before, after }) |set| std.debug.assert(std.sort.isSorted(Package, set.sorted, {}, Package.lessThan));
+    }
     var changes: std.ArrayList(Change) = .empty;
     var a = before.sorted;
     var b = after.sorted;
@@ -87,4 +94,55 @@ test "a set does not differ from itself" {
     defer arena.deinit();
     const set = try PackageSet.parse(arena.allocator(), closure(&.{ "bash-5.3", "zig-0.17.1" }));
     try testing.expectEqual(0, (try diff(arena.allocator(), set, set)).len);
+}
+
+fn holds(set: []const Package, wanted: Package) bool {
+    for (set) |item| if (item.eql(wanted)) return true;
+    return false;
+}
+
+test "says of every package in random systems what is true" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng: std.Random.DefaultPrng = .init(1);
+    const random = prng.random();
+    // Names that start alike, and few of them, so that they often meet.
+    const names = [_][]const u8{ "a", "a-b", "ab", "a+", "llvm", "llvm-tools", "z" };
+
+    for (0..5_000) |_| {
+        defer _ = arena.reset(.retain_capacity);
+        var sets: [2]PackageSet = undefined;
+        for (&sets) |*set| {
+            var text: std.Io.Writer.Allocating = .init(a);
+            for (0..random.uintLessThan(usize, 12)) |_|
+                try text.writer.print("/nix/store/00000000000000000000000000000001-{s}-{d}\n", .{ names[random.uintLessThan(usize, names.len)], random.uintLessThan(u8, 4) });
+            set.* = try PackageSet.parse(a, text.written());
+        }
+        const before, const after = sets;
+        const changes = try diff(a, before, after);
+
+        for (changes, 0..) |change, i| {
+            try testing.expect(!sameVersions(change.before, change.after));
+            if (i > 0) try testing.expect(std.mem.lessThan(u8, changes[i - 1].name, change.name));
+        }
+        // Nothing is made up, left out or put under the wrong name.
+        for (names) |name| {
+            const change = for (changes) |c| {
+                if (std.mem.eql(u8, c.name, name)) break c;
+            } else null;
+            var differs = false;
+            for (0..4) |v| {
+                const item: Package = .{ .name = name, .version = &.{'0' + @as(u8, @intCast(v))} };
+                const was = holds(before.sorted, item);
+                const is = holds(after.sorted, item);
+                if (was != is) differs = true;
+                if (change) |c| {
+                    try testing.expectEqual(was, holds(c.before, item));
+                    try testing.expectEqual(is, holds(c.after, item));
+                }
+            }
+            try testing.expectEqual(differs, change != null);
+        }
+    }
 }

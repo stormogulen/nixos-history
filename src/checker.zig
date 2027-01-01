@@ -9,6 +9,7 @@ const Store = @import("store.zig").Store;
 
 const Available = core.available.Available;
 
+/// The command behind `nixos-history check`. What it allocates lives in `arena`.
 pub const Checker = struct {
     io: std.Io,
     arena: std.mem.Allocator,
@@ -21,14 +22,17 @@ pub const Checker = struct {
     ids: *Ids,
     machine: programs.Machine = .{},
 
+    /// What was found, and how to say it.
     pub const Report = struct {
         available: Available,
         message: core.available.Message,
     };
 
-    pub fn run(self: Checker) !Report {
+    /// Checks, saves the result, and sends a notification if it is news.
+    /// `Interrupted` after Ctrl-C.
+    pub fn check(self: Checker) !Report {
         const base = programs.systemAt(self.io, self.arena, self.machine.current_system) orelse return error.NoRunningSystem;
-        const result = try self.check(base);
+        const result = try self.find(base);
         const available: Available = .{ .id = try self.ids.next(), .base = base, .result = result };
         const message = try core.available.message(self.arena, result, try self.changes(available), self.highlight);
 
@@ -38,26 +42,36 @@ pub const Checker = struct {
         return .{ .available = available, .message = message };
     }
 
-    fn check(self: Checker, base: core.StorePath) !core.available.Result {
+    fn find(self: Checker, base: core.StorePath) !core.available.Result {
         const dir = try std.fs.path.join(self.arena, &.{ self.store_path, "checking" });
         // Stays after the check, so that Nix keeps the build until the next.
         const link = try std.fs.path.join(self.arena, &.{ self.store_path, "available" });
         try self.store.dir.deleteTree(self.io, "checking");
+        // Best effort: the next check deletes it first.
         defer self.store.dir.deleteTree(self.io, "checking") catch {};
         try self.copyRepository(dir);
 
         const values = [_]core.template.Value{ .{ .name = "{dir}", .text = dir }, .{ .name = "{link}", .text = link } };
-        const update = try programs.wait(self.io, try core.template.render(self.arena, self.commands.update, &values), .{ .path = dir });
-        if (programs.exitCode(update) != 0) return .{ .failed = .{ .step = .update, .status = programs.exitCode(update) } };
+        const update = try self.run(self.commands.update, &values, dir);
+        if (update != 0) return .{ .failed = .{ .step = .update, .status = update } };
 
-        self.store.dir.deleteFile(self.io, "available") catch {};
-        const build = try programs.wait(self.io, try core.template.render(self.arena, self.commands.build, &values), .{ .path = dir });
-        if (programs.exitCode(build) != 0) return .{ .failed = .{ .step = .build, .status = programs.exitCode(build) } };
+        try self.store.remove("available");
+        const build = try self.run(self.commands.build, &values, dir);
+        if (build != 0) return .{ .failed = .{ .step = .build, .status = build } };
 
         const system = programs.systemAt(self.io, self.arena, link) orelse return error.NoSystemBuilt;
         if (system.eql(base)) return .up_to_date;
         for ([_]core.StorePath{ base, system }) |s| try programs.savePackages(self.store, self.arena, self.machine, s);
         return .{ .update = .{ .system = system, .changes = (try self.compare(base, system)).len } };
+    }
+
+    /// Returns the exit code. Ctrl-C says nothing about the update, so it ends
+    /// the check.
+    fn run(self: Checker, words: []const []const u8, values: []const core.template.Value, dir: []const u8) !u8 {
+        return switch (try programs.wait(self.io, try core.template.render(self.arena, words, values), .{ .path = dir })) {
+            .code => |code| code,
+            .interrupted => error.Interrupted,
+        };
     }
 
     /// With everything in it, also files that Git does not know yet: that is
@@ -88,7 +102,7 @@ pub const Checker = struct {
     /// Nobody may be there to see it, so a failure does not matter: the result
     /// is saved and printed as well.
     fn notify(self: Checker, message: core.available.Message) void {
-        _ = programs.output(self.io, self.arena, &.{ self.machine.notify_send, "--app-name=nixos-history", message.title, message.body }) catch {};
+        _ = programs.output(self.io, self.arena, &.{ self.machine.notify_send, "--app-name=nixos-history", message.title, message.body }, .hide) catch {};
     }
 };
 
@@ -144,7 +158,7 @@ test "checks a copy, and tells about each update once" {
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "next", .data = new });
     for (0..2) |_| {
-        const report = try checker.run();
+        const report = try checker.check();
         try testing.expectEqual(1, report.available.result.update.changes);
         try testing.expectEqualStrings("firefox 146 → 147", report.message.body);
     }
@@ -153,10 +167,16 @@ test "checks a copy, and tells about each update once" {
     try testing.expectError(error.FileNotFound, store.dir.access(testing.io, "checking", .{}));
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "broken", .data = "" });
-    try testing.expectEqual(.build, (try checker.run()).available.result.failed.step);
+    try testing.expectEqual(.build, (try checker.check()).available.result.failed.step);
     try tmp.dir.deleteFile(testing.io, "broken");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "next", .data = old });
-    try testing.expectEqual(.up_to_date, std.meta.activeTag((try checker.run()).available.result));
+    try testing.expectEqual(.up_to_date, std.meta.activeTag((try checker.check()).available.result));
+
+    // Ctrl-C is not news, and what was known before stays.
+    var interrupted = checker;
+    interrupted.commands.update = &.{ "sh", "-c", "kill -INT $$" };
+    try testing.expectError(error.Interrupted, interrupted.check());
+    try testing.expectEqual(.up_to_date, std.meta.activeTag((try store.available(a)).?.result));
 
     const told = try tmp.dir.readFileAlloc(testing.io, "told", a, .unlimited);
     try testing.expectEqualStrings(

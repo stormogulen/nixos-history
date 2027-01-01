@@ -2,8 +2,10 @@
 
 const std = @import("std");
 const event = @import("event.zig");
+const log = @import("log.zig");
 const StorePath = @import("store_path.zig").StorePath;
 
+/// One rebuild and what became of it.
 pub const Attempt = struct {
     id: event.Id,
     action: event.Action,
@@ -15,6 +17,7 @@ pub const Attempt = struct {
     mark: ?Mark = null,
 };
 
+/// The state of an attempt, as it is shown.
 pub const Status = enum {
     /// Marked by hand as working.
     worked,
@@ -30,6 +33,7 @@ pub const Status = enum {
     no_result,
 };
 
+/// Works out the status from the outcome and the mark.
 pub fn status(attempt: Attempt) Status {
     return switch (attempt.outcome orelse return .no_result) {
         .succeeded => if (attempt.mark) |mark| switch (mark.verdict) {
@@ -67,40 +71,46 @@ pub fn previousInUse(list: []const Attempt, index: usize) ?Attempt {
     return null;
 }
 
+/// A verdict with its note.
 pub const Mark = struct {
     verdict: event.Verdict,
     note: []const u8,
 };
 
+/// The first three mean that the events cannot have happened in this order.
 pub const Error = error{ DuplicateAttempt, UnknownAttempt, FinishedTwice, OutOfMemory };
 
 /// Attempts in the order they were started. File order decides, not the time
-/// in the ids, so a clock that was set back cannot reorder history.
-pub fn attempts(arena: std.mem.Allocator, events: []const event.Event) Error![]const Attempt {
+/// in the ids, so a clock that was set back cannot reorder history. After an
+/// error, `diagnostics` has the line of the event, as each has its own.
+pub fn attempts(arena: std.mem.Allocator, events: []const event.Event, diagnostics: *log.Diagnostics) Error![]const Attempt {
     var result: std.ArrayList(Attempt) = .empty;
     var index: std.AutoHashMapUnmanaged(u128, usize) = .empty;
-    for (events) |e| switch (e.body) {
-        .started => |started| {
-            const slot = try index.getOrPut(arena, e.id.ulid.raw());
-            if (slot.found_existing) return error.DuplicateAttempt;
-            slot.value_ptr.* = result.items.len;
-            try result.append(arena, .{
-                .id = e.id,
-                .action = started.action,
-                .revision = started.revision,
-            });
-        },
-        .finished => |finished| {
-            const i = index.get(finished.attempt.ulid.raw()) orelse return error.UnknownAttempt;
-            const attempt = &result.items[i];
-            if (attempt.outcome != null) return error.FinishedTwice;
-            attempt.outcome = finished.outcome;
-        },
-        .marked => |marked| {
-            const i = index.get(marked.attempt.ulid.raw()) orelse return error.UnknownAttempt;
-            result.items[i].mark = .{ .verdict = marked.verdict, .note = marked.note };
-        },
-    };
+    for (events, 1..) |e, line| {
+        diagnostics.line = line;
+        switch (e.body) {
+            .started => |started| {
+                const slot = try index.getOrPut(arena, e.id.ulid.raw());
+                if (slot.found_existing) return error.DuplicateAttempt;
+                slot.value_ptr.* = result.items.len;
+                try result.append(arena, .{
+                    .id = e.id,
+                    .action = started.action,
+                    .revision = started.revision,
+                });
+            },
+            .finished => |finished| {
+                const i = index.get(finished.attempt.ulid.raw()) orelse return error.UnknownAttempt;
+                const attempt = &result.items[i];
+                if (attempt.outcome != null) return error.FinishedTwice;
+                attempt.outcome = finished.outcome;
+            },
+            .marked => |marked| {
+                const i = index.get(marked.attempt.ulid.raw()) orelse return error.UnknownAttempt;
+                result.items[i].mark = .{ .verdict = marked.verdict, .note = marked.note };
+            },
+        }
+    }
     return result.items;
 }
 
@@ -120,7 +130,8 @@ fn verdictEvent(comptime last: u8, verdict: event.Verdict) event.Event {
 test "combines the events of an attempt, and the last verdict wins" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const result = try attempts(arena.allocator(), &.{ start, cancel, verdictEvent('3', .good), verdictEvent('4', .bad) });
+    var diagnostics: log.Diagnostics = .{};
+    const result = try attempts(arena.allocator(), &.{ start, cancel, verdictEvent('3', .good), verdictEvent('4', .bad) }, &diagnostics);
     try testing.expectEqual(1, result.len);
     try testing.expectEqual(.cancelled, std.meta.activeTag(result[0].outcome.?));
     try testing.expectEqual(.bad, result[0].mark.?.verdict);
@@ -129,17 +140,20 @@ test "combines the events of an attempt, and the last verdict wins" {
 test "an attempt without a result has no outcome" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const result = try attempts(arena.allocator(), &.{start});
+    var diagnostics: log.Diagnostics = .{};
+    const result = try attempts(arena.allocator(), &.{start}, &diagnostics);
     try testing.expectEqual(null, result[0].outcome);
 }
 
-test "rejects events that cannot have happened" {
+test "rejects events that cannot have happened, and says where" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectError(error.UnknownAttempt, attempts(a, &.{cancel}));
-    try testing.expectError(error.DuplicateAttempt, attempts(a, &.{ start, start }));
-    try testing.expectError(error.FinishedTwice, attempts(a, &.{ start, cancel, cancel }));
+    var diagnostics: log.Diagnostics = .{};
+    try testing.expectError(error.UnknownAttempt, attempts(a, &.{cancel}, &diagnostics));
+    try testing.expectError(error.FinishedTwice, attempts(a, &.{ start, cancel, cancel }, &diagnostics));
+    try testing.expectError(error.DuplicateAttempt, attempts(a, &.{ start, start, cancel, cancel }, &diagnostics));
+    try testing.expectEqual(2, diagnostics.line);
 }
 
 test "compares with the last system that was in use" {

@@ -1,6 +1,5 @@
-//! The pure core of nixos-history: no clock, no files, no
-//! processes. Bytes come in, typed values go out. Everything that touches the system belongs in the
-//! programs that use this module.
+//! The pure core of nixos-history: no clock, no files, no processes. Bytes come
+//! in, typed values go out. Everything that touches the system is outside it.
 
 pub const available = @import("available.zig");
 pub const bisect = @import("bisect.zig");
@@ -26,5 +25,6 @@ test {
     _ = verdict;
     _ = package;
     _ = diff;
+    _ = template;
     _ = StorePath;
 }

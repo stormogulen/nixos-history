@@ -19,12 +19,15 @@ const event = @import("event.zig");
 const json = @import("json.zig");
 const template = @import("template.zig");
 
+/// The config file.
 pub const Config = struct {
     commands: ?Commands = null,
     /// The Git repository of the NixOS config, for noting the commit.
     repository: ?Directory = null,
     check: ?Check = null,
-    /// The packages worth naming in a message, if they change.
+    /// The packages worth naming in a message, if they change. These are only a
+    /// default with common ones: those that are not installed never change, so
+    /// they are never named.
     highlight: []const []const u8 = &.{
         "linux", "mesa",        "systemd",          "firefox", "chromium", "hyprland",
         "niri",  "gnome-shell", "plasma-workspace", "ghostty", "neovim",   "emacs",
@@ -45,11 +48,13 @@ pub const Commands = struct {
     rebuild: Rebuild,
     rollback: Rollback,
 
+    /// For nh, the default if it is installed.
     pub const nh: Commands = .{
         .rebuild = .{ .words = &.{ "nh", "os", "{action}", "--out-link", "{link}" } },
         .rollback = .{ .words = &.{ "nh", "os", "rollback" } },
     };
 
+    /// For the tool that comes with NixOS.
     pub const nixos_rebuild: Commands = .{
         .rebuild = .{ .words = &.{ "nixos-rebuild", "{action}", "--sudo" } },
         .rollback = .{ .words = &.{ "nixos-rebuild", "switch", "--rollback", "--sudo" } },
@@ -73,6 +78,8 @@ pub const Commands = struct {
 pub const Rebuild = struct {
     words: []const []const u8,
 
+    /// `InvalidCommand` if `{action}` is missing or a placeholder is unknown.
+    /// Borrows the words.
     pub fn parse(words: []const []const u8) error{InvalidCommand}!Rebuild {
         // Without the action, `nixos-history boot` would quietly do something
         // else.
@@ -88,6 +95,7 @@ pub const Rebuild = struct {
         return template.uses(self.words, "{link}");
     }
 
+    /// Lets `std.json` read it, and checks it.
     pub fn jsonParse(arena: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Rebuild {
         const words = try std.json.innerParse([]const []const u8, arena, source, options);
         return parse(words) catch error.UnexpectedToken;
@@ -98,6 +106,7 @@ pub const Rebuild = struct {
 pub const Rollback = struct {
     words: []const []const u8,
 
+    /// Lets `std.json` read it, and checks it.
     pub fn jsonParse(arena: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Rollback {
         const words = try std.json.innerParse([]const []const u8, arena, source, options);
         if (words.len == 0) return error.UnexpectedToken;
@@ -113,6 +122,7 @@ pub const Check = struct {
     /// Builds the system and leaves a link to it at `{link}`.
     build: []const []const u8,
 
+    /// What is known about the repository and this machine.
     pub const Found = struct {
         tack: bool,
         flake: bool,
@@ -150,6 +160,7 @@ pub const Check = struct {
         return .{ .update = update, .build = try arena.dupe([]const u8, build) };
     }
 
+    /// Lets `std.json` read it, and checks it.
     pub fn jsonParse(arena: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Check {
         const raw = try std.json.innerParse(struct {
             update: []const []const u8,
@@ -165,12 +176,15 @@ pub const Check = struct {
     }
 };
 
+/// The absolute path of a directory.
 pub const Directory = struct {
     path: []const u8,
 
+    /// Borrows the path, without the slashes at its end.
     pub fn parse(path: []const u8) error{NotAbsolute}!Directory {
         if (!std.fs.path.isAbsolute(path)) return error.NotAbsolute;
-        return .{ .path = path };
+        const trimmed = std.mem.trimEnd(u8, path, "/");
+        return .{ .path = if (trimmed.len > 0) trimmed else "/" };
     }
 
     /// The directory in a flake reference such as `/etc/nixos#laptop`. Null if
@@ -184,6 +198,7 @@ pub const Directory = struct {
         return parse(path) catch null;
     }
 
+    /// Lets `std.json` read it, with the same checks as `parse`.
     pub fn jsonParse(arena: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Directory {
         return json.parseString(Directory, arena, source, options);
     }
@@ -240,6 +255,8 @@ test "rejects a config that cannot be meant" {
 test "finds the directory in a flake reference" {
     const cases = [_]struct { []const u8, ?[]const u8 }{
         .{ "/etc/nixos", "/etc/nixos" },
+        .{ "/etc/nixos/", "/etc/nixos" },
+        .{ "/", "/" },
         .{ "/home/me/nixos#laptop", "/home/me/nixos" },
         .{ "path:/home/me/nixos", "/home/me/nixos" },
         .{ "git+file:///home/me/nixos?ref=main#laptop", "/home/me/nixos" },

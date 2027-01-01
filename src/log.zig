@@ -6,6 +6,7 @@ const std = @import("std");
 const event = @import("event.zig");
 const Event = event.Event;
 
+/// The format of a line.
 pub const version = 1;
 
 const Line = struct {
@@ -25,6 +26,7 @@ pub fn encode(writer: *std.Io.Writer, e: Event) std.Io.Writer.Error!void {
     try writer.writeByte('\n');
 }
 
+/// A decoded file.
 pub const Log = struct {
     events: []const Event,
     /// Bytes up to and including the last complete line. Anything after that
@@ -33,6 +35,8 @@ pub const Log = struct {
     complete_len: usize,
 };
 
+/// `UnsupportedVersion`: a newer nixos-history wrote it. `InvalidLine`: it is
+/// damaged.
 pub const DecodeError = error{ InvalidLine, UnsupportedVersion, OutOfMemory };
 
 /// Where decoding stopped, for the error message.
@@ -148,4 +152,33 @@ test "reports the line that is wrong" {
     try expectDecodeError(error.InvalidLine, 1, "{\"v\":1,\"id\":\"nope\",\"body\":{\"started\":{\"action\":\"boot\"}}}\n");
     // from a newer nixos-history, with fields this one does not know
     try expectDecodeError(error.UnsupportedVersion, 2, good ++ "{\"v\":2,\"shiny\":true}\n");
+}
+
+test "damage is refused or read the same way twice, never a crash" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buffer: [4096]u8 = undefined;
+    const good = try encodeAll(&buffer, &samples);
+    var prng: std.Random.DefaultPrng = .init(1);
+    const random = prng.random();
+
+    var accepted: usize = 0;
+    for (0..20_000) |_| {
+        defer _ = arena.reset(.retain_capacity);
+        const bytes = try a.dupe(u8, good);
+        for (0..random.intRangeAtMost(usize, 1, 3)) |_| {
+            // Half the time a byte from the file itself, which gets further.
+            bytes[random.uintLessThan(usize, bytes.len)] =
+                if (random.boolean()) random.int(u8) else good[random.uintLessThan(usize, good.len)];
+        }
+        var diagnostics: Diagnostics = .{};
+        const first = decode(a, bytes, &diagnostics) catch continue;
+        accepted += 1;
+        var again: std.Io.Writer.Allocating = .init(a);
+        for (first.events) |e| try encode(&again.writer, e);
+        const second = try decode(a, again.written(), &diagnostics);
+        try testing.expectEqualDeep(first.events, second.events);
+    }
+    try testing.expect(accepted > 100); // or it tested nothing
 }
