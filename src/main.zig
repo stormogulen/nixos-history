@@ -7,6 +7,7 @@ const Bisector = @import("bisector.zig").Bisector;
 const resolve = @import("bisector.zig").resolve;
 const Checker = @import("checker.zig").Checker;
 const Ids = @import("ids.zig").Ids;
+const programs = @import("programs.zig");
 const Recorder = @import("recorder.zig").Recorder;
 const onlyTalks = @import("recorder.zig").onlyTalks;
 const Setup = @import("setup.zig").Setup;
@@ -145,7 +146,7 @@ pub fn main(init: std.process.Init) !u8 {
             var diagnostics: core.log.Diagnostics = .{};
             const attempts = store.attempts(arena, &diagnostics) catch |err|
                 std.process.fatal("{s}/history.jsonl, line {d}: {t}", .{ path.?, diagnostics.line, err });
-            if (arguments.command == .log) try printLog(init.io, attempts) else try browse(init, store, &ids);
+            if (arguments.command == .log) try printLog(init.io, attempts) else try browse(init, store, &ids, if (arguments.dir == null) (programs.Machine{}).current_system else null);
             return 0;
         },
         .config, .record, .help, .version => unreachable, // done above
@@ -212,6 +213,7 @@ fn check(io: std.Io, arena: std.mem.Allocator, setup: Setup, store: Store, ids: 
     };
     const report = checker.check() catch |err| switch (err) {
         error.Interrupted => return core.verdict.interrupted_code,
+        error.SystemChanged => std.process.fatal("another system was put in use during the check, so its result says nothing. Run it again", .{}),
         else => std.process.fatal("the check stopped: {t}", .{err}),
     };
     var buffer: [1024]u8 = undefined;
@@ -265,6 +267,9 @@ fn explain(err: anyerror) []const u8 {
         error.Contradiction => "an older commit broke and a newer one worked, so the problem comes and goes. The search is over",
         error.NotSwitched => "NixOS did not switch to it, so there is nothing to try yet. Use again to try once more, or stop to give up",
         error.NothingRan => "the commit under test has not run yet. Use again to start it",
+        error.OtherSystem => "another system is running than the one under test, so the answer would be about that one. Use again to go back to the test",
+        error.NoBootId => "the kernel does not say which boot this is, so a restart would go unnoticed",
+        error.Restarted => "the computer was restarted, which ended the test, so it is your usual system that works. Use again to run the commit once more. If it crashed, say broke",
         error.InvalidSession => "the saved search is damaged. Use stop to give up",
         error.CommandFailed => "git did not do what was asked of it; it says why above",
         error.Interrupted => "interrupted. Use again to go on, or stop to give up",
@@ -281,8 +286,8 @@ fn defaultDir(arena: std.mem.Allocator, environ: *const std.process.Environ.Map)
     return try std.fs.path.join(arena, &.{ home, ".local/state/nixos-history" });
 }
 
-fn browse(init: std.process.Init, store: Store, ids: *Ids) !void {
-    const tui: *Tui = try .create(init.gpa, store, ids);
+fn browse(init: std.process.Init, store: Store, ids: *Ids, current_system: ?[]const u8) !void {
+    const tui: *Tui = try .create(init.gpa, store, ids, current_system);
     defer tui.destroy(init.gpa);
 
     var buffer: [4096]u8 = undefined;

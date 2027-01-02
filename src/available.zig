@@ -13,7 +13,7 @@ pub const version = 1;
 /// The result of one check, as it is saved.
 pub const Available = struct {
     v: u32 = version,
-    /// Says when the check was made.
+    /// Says when the check began.
     id: event.Id,
     /// The running system it was compared with.
     base: StorePath,
@@ -34,12 +34,16 @@ pub const Available = struct {
         return if (value.v == version) value else null;
     }
 
-    /// False once another system was put in use after the check, as the
-    /// comparison is then wrong. What was in use before it says nothing: the
-    /// running system may have come from a tool that records no history.
-    pub fn isCurrent(self: Available, attempts: []const history.Attempt) bool {
+    /// False once the comparison is about a system that is no longer in use.
+    /// The running system shows that, also after a switch that failed halfway.
+    /// Pass null if it is not known. The history adds what only starts with the
+    /// next boot. What ended before the check began says nothing: the running
+    /// system may have come from a tool that records no history.
+    pub fn isCurrent(self: Available, running: ?StorePath, attempts: []const history.Attempt) bool {
+        if (running) |system| if (!system.eql(self.base)) return false;
         const latest = history.previousInUse(attempts, attempts.len) orelse return true;
-        if (latest.id.unixMillis() < self.id.unixMillis()) return true;
+        const ended = latest.finished orelse latest.id;
+        if (ended.unixMillis() < self.id.unixMillis()) return true;
         return history.system(latest).?.eql(self.base);
     }
 };
@@ -160,11 +164,31 @@ test "names the highlights in the order asked for" {
 }
 
 test "is out of date once another system is in use" {
-    const update = testValue(.{ .update = .{ .system = b_system, .changes = 3 } });
-    const in_use = [_]history.Attempt{.{ .id = update.id, .action = .@"switch", .revision = null, .outcome = .{ .succeeded = .{ .system = b_system } } }};
-    try testing.expect(update.isCurrent(&.{}));
-    try testing.expect(!update.isCurrent(&in_use));
-    var later = update;
-    later.id = event.Id.parse("01KD900000000000000000000A") catch unreachable;
-    try testing.expect(later.isCurrent(&in_use));
+    const early = event.Id.parse("01KD8Z0000000000000000000A") catch unreachable;
+    const late = event.Id.parse("01KD900000000000000000000A") catch unreachable;
+    const middle = event.Id.parse("01KD8ZZ000000000000000000A") catch unreachable;
+    var update = testValue(.{ .update = .{ .system = b_system, .changes = 3 } });
+    update.id = middle;
+    const base = update.base;
+    const ok: event.Outcome = .{ .succeeded = .{ .system = b_system } };
+    const failed: event.Outcome = .{ .activation_failed = .{ .system = b_system, .status = 4 } };
+    const cases = [_]struct { current: bool, running: ?StorePath, began: event.Id, ended: event.Id, action: event.Action, outcome: event.Outcome }{
+        // Before the check. The running system came from another tool.
+        .{ .current = true, .running = base, .began = early, .ended = early, .action = .@"switch", .outcome = ok },
+        // After it. `boot` leaves the running system as it is.
+        .{ .current = false, .running = b_system, .began = late, .ended = late, .action = .@"switch", .outcome = ok },
+        .{ .current = false, .running = base, .began = late, .ended = late, .action = .boot, .outcome = ok },
+        .{ .current = false, .running = null, .began = late, .ended = late, .action = .@"switch", .outcome = ok },
+        // It began before the check and ended after that began.
+        .{ .current = false, .running = base, .began = early, .ended = late, .action = .boot, .outcome = ok },
+        // A failed switch may have changed the system, or not.
+        .{ .current = false, .running = b_system, .began = late, .ended = late, .action = .@"switch", .outcome = failed },
+        .{ .current = true, .running = base, .began = late, .ended = late, .action = .@"switch", .outcome = failed },
+    };
+    for (cases) |case| {
+        const attempts = [_]history.Attempt{.{ .id = case.began, .action = case.action, .revision = null, .outcome = case.outcome, .finished = case.ended }};
+        try testing.expectEqual(case.current, update.isCurrent(case.running, &attempts));
+    }
+    try testing.expect(update.isCurrent(base, &.{}));
+    try testing.expect(!update.isCurrent(b_system, &.{}));
 }

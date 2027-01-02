@@ -44,11 +44,21 @@ pub const Bisector = struct {
         try self.proceed(.{ .repository = repository, .commits = commits.items, .verdicts = verdicts });
     }
 
-    /// Records the answer for the commit that is running now.
+    /// Records the answer for the commit under test. `NothingRan`,
+    /// `OtherSystem` and `Restarted` say why it cannot be about that commit.
     pub fn answer(self: Bisector, verdict: core.bisect.Verdict) !void {
         const session = (try self.store.session(self.arena)) orelse return error.NotSearching;
-        // The link outlives a restart, as a crash is an answer too.
-        if (programs.systemAt(self.io, self.arena, try self.path("bisect-system")) == null) return error.NothingRan;
+        const candidate = programs.systemAt(self.io, self.arena, try self.path("bisect-system")) orelse return error.NothingRan;
+        const boot = session.boot orelse return error.NothingRan;
+        if (std.mem.eql(u8, boot, try programs.bootId(self.io, self.arena, self.machine))) {
+            const running = programs.systemAt(self.io, self.arena, self.machine.current_system) orelse return error.OtherSystem;
+            if (!running.eql(candidate)) return error.OtherSystem;
+        } else switch (verdict) {
+            // A restart ends the test, so what works now is the usual system.
+            .worked => return error.Restarted,
+            // It may have crashed, which is an answer too.
+            .broke, .skip => {},
+        }
         switch (try core.bisect.next(session.verdicts)) {
             .candidate => |i| try self.proceed(try session.with(self.arena, i, verdict)),
             .found, .one_of => try self.proceed(session),
@@ -82,7 +92,7 @@ pub const Bisector = struct {
                     const commit = session.commits[i];
                     try self.out.print("Building {s} ({d} more to test at most)\n", .{ try self.title(session, commit), try core.bisect.testsLeft(session.verdicts) });
                     try self.out.flush();
-                    if (try self.tryOut(session.repository, commit)) return;
+                    if (try self.tryOut(session, commit)) return;
                     try self.out.writeAll("It does not build, so it is skipped.\n");
                     session = try session.with(self.arena, i, .skip);
                 },
@@ -100,7 +110,8 @@ pub const Bisector = struct {
     }
 
     /// Builds a commit and lets NixOS switch to it. False if it does not build.
-    fn tryOut(self: Bisector, repository: []const u8, commit: Commit) !bool {
+    fn tryOut(self: Bisector, session: Session, commit: Commit) !bool {
+        const repository = session.repository;
         const build = self.build orelse return error.UnknownBuild;
         // The config can be in a directory of a larger repository.
         const root = std.mem.trimEnd(u8, try self.git(repository, &.{ "rev-parse", "--show-toplevel" }), "\n");
@@ -125,6 +136,10 @@ pub const Bisector = struct {
         }
         const system = programs.systemAt(self.io, self.arena, link) orelse return error.NoSystemBuilt;
 
+        // Before the switch, as that may be the last thing this boot does.
+        var tested = session;
+        tested.boot = try programs.bootId(self.io, self.arena, self.machine);
+        try self.store.saveSession(self.arena, tested);
         const status = try self.activate(system.text);
         // With a wrong password or Ctrl-C, NixOS never began to switch. A
         // verdict would then be about another system.
@@ -206,6 +221,7 @@ const Scene = struct {
     arena: std.heap.ArenaAllocator,
     root: []const u8 = "",
     repository: []const u8 = "repo",
+    boots: u8 = 0,
     store: Store = undefined,
     text: std.Io.Writer.Allocating = undefined,
 
@@ -227,6 +243,7 @@ const Scene = struct {
         self.root = try self.tmp.dir.realPathFileAlloc(testing.io, ".", a);
         self.store = try .openOrCreate(testing.io, try self.at("state"));
         self.text = .init(a);
+        try self.restart();
         try self.script("build", "[ $(cat \"$1/n\") = \"$(cat \"$R/unbuildable\" 2>/dev/null)\" ] && exit 1; ln -s /nix/store/0000000000000000000000000000000$(cat \"$1/n\")-system \"$2\"");
         try self.script("sudo", "[ -e \"$R/locked\" ] && exit 1; S=${1%/bin/*}; [ \"$S\" = \"$R/profile\" ] && S=" ++ usual ++ "; ln -sfn \"$S\" \"$R/current\"");
         try self.script("commit", "cd \"$R\"; git init -q repo; cd repo; for i in 1 2 3 4 5 6 7 8; do echo $i > n; git add n; git -c user.name=t -c user.email=t@t commit -qm \"change $i\"; done");
@@ -250,7 +267,7 @@ const Scene = struct {
             .store_path = try self.at("state"),
             .build = try self.arena.allocator().dupe([]const u8, &.{ try self.at("build"), "{dir}", "{link}" }),
             .out = &self.text.writer,
-            .machine = .{ .sudo = try self.at("sudo"), .current_system = try self.at("current"), .system_profile = try self.at("profile") },
+            .machine = .{ .sudo = try self.at("sudo"), .current_system = try self.at("current"), .system_profile = try self.at("profile"), .boot_id = try self.at("boot_id") },
         };
     }
 
@@ -268,6 +285,25 @@ const Scene = struct {
     fn running(self: *Scene) !u8 {
         const system = programs.systemAt(testing.io, self.arena.allocator(), try self.at("current")) orelse return error.NothingRuns;
         return std.fmt.charToDigit(system.hash()[31], 10);
+    }
+
+    /// The usual system comes back, in a new boot.
+    fn restart(self: *Scene) !void {
+        self.boots += 1;
+        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = "boot_id", .data = &.{ '0' + self.boots, '\n' } });
+        try self.run(usual);
+    }
+
+    /// Something else puts a system in use.
+    fn run(self: *Scene, system: []const u8) !void {
+        self.tmp.dir.deleteFile(testing.io, "current") catch |err| if (err != error.FileNotFound) return err;
+        try self.tmp.dir.symLink(testing.io, system, "current", .{});
+    }
+
+    fn answers(self: *Scene) !usize {
+        var count: usize = 0;
+        for ((try self.store.session(self.arena.allocator())).?.verdicts) |verdict| count += @intFromBool(verdict != null);
+        return count;
     }
 
     /// Answers truthfully until the search is over.
@@ -351,7 +387,7 @@ test "a damaged search can be given up, and the usual system is left alone if it
     try scene.setUp();
     try scene.store.dir.writeFile(testing.io, .{ .sub_path = "bisect.json", .data = "{" });
     try testing.expectError(error.InvalidSession, (try scene.bisector()).again());
-    try scene.tmp.dir.symLink(testing.io, Scene.usual ++ "-system", "current", .{});
+    try scene.run(Scene.usual ++ "-system");
     try scene.tmp.dir.symLink(testing.io, Scene.usual ++ "-system", "system-1-link", .{});
     try scene.tmp.dir.symLink(testing.io, "system-1-link", "profile", .{});
     try scene.tmp.dir.writeFile(testing.io, .{ .sub_path = "locked", .data = "" }); // sudo would fail
@@ -376,4 +412,69 @@ test "Ctrl-C during a build does not skip the commit" {
     try scene.script("build", "kill -INT $PPID; sleep 0.1; exit 1");
     try testing.expectError(error.Interrupted, scene.start("HEAD~7", "HEAD"));
     for ((try scene.store.session(scene.arena.allocator())).?.verdicts) |verdict| try testing.expectEqual(null, verdict);
+}
+
+test "refuses an answer about another system than the one under test" {
+    var scene: Scene = .init();
+    defer scene.deinit();
+    try scene.setUp();
+    try scene.start("HEAD~7", "HEAD");
+    try scene.run(Scene.usual); // a rebuild in between, for one
+    for ([_]core.bisect.Verdict{ .worked, .broke, .skip }) |verdict|
+        try testing.expectError(error.OtherSystem, (try scene.bisector()).answer(verdict));
+    try testing.expectEqual(0, try scene.answers());
+    try (try scene.bisector()).again();
+    try scene.search(3);
+    try testing.expect(scene.said("change 3\nt, "));
+}
+
+test "after a restart, a commit can have broken but not worked" {
+    for ([_]core.bisect.Verdict{ .broke, .skip }) |verdict| {
+        var scene: Scene = .init();
+        defer scene.deinit();
+        try scene.setUp();
+        try scene.start("HEAD~7", "HEAD");
+        try scene.restart();
+        try testing.expectError(error.Restarted, (try scene.bisector()).answer(.worked));
+        try testing.expectEqual(0, try scene.answers());
+        try (try scene.bisector()).answer(verdict);
+        try testing.expectEqual(1, try scene.answers());
+    }
+}
+
+test "after a restart, again makes every answer possible" {
+    var scene: Scene = .init();
+    defer scene.deinit();
+    try scene.setUp();
+    try scene.start("HEAD~7", "HEAD");
+    try scene.restart();
+    try (try scene.bisector()).again();
+    try (try scene.bisector()).answer(.worked);
+    try testing.expectEqual(1, try scene.answers());
+}
+
+test "a crash during the switch is an answer" {
+    var scene: Scene = .init();
+    defer scene.deinit();
+    try scene.setUp();
+    // What is on the disk when NixOS begins to switch is all that survives.
+    try scene.script("sudo", "cp \"$R/state/bisect.json\" \"$R/survives\"; ln -sfn \"${1%/bin/*}\" \"$R/current\"");
+    try scene.start("HEAD~7", "HEAD");
+    const a = scene.arena.allocator();
+    try scene.store.dir.writeFile(testing.io, .{ .sub_path = "bisect.json", .data = try scene.tmp.dir.readFileAlloc(testing.io, "survives", a, .unlimited) });
+    try scene.restart();
+    try (try scene.bisector()).answer(.broke);
+    try testing.expectEqual(1, try scene.answers());
+}
+
+test "a search that was saved without its boot has to run the commit again" {
+    var scene: Scene = .init();
+    defer scene.deinit();
+    try scene.setUp();
+    try scene.start("HEAD~7", "HEAD");
+    const a = scene.arena.allocator();
+    var session = (try scene.store.session(a)).?;
+    session.boot = null; // as version 0.3.0 left it
+    try scene.store.saveSession(a, session);
+    try testing.expectError(error.NothingRan, (try scene.bisector()).answer(.broke));
 }

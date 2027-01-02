@@ -136,6 +136,10 @@ pub const Store = struct {
             try file.sync(self.io);
         }
         try self.dir.rename(partial, self.dir, name, self.io);
+        // The new name is in the directory, which is written apart from the file.
+        const parent = try self.dir.openDir(self.io, std.fs.path.dirname(name) orelse ".", .{ .iterate = true });
+        defer parent.close(self.io);
+        try (std.Io.File{ .handle = parent.handle, .flags = .{ .nonblocking = false } }).sync(self.io);
     }
 
     /// Adds one event. The lock keeps two running copies from writing over each

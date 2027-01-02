@@ -82,6 +82,8 @@ pub const Session = struct {
     /// Oldest first. The last is the one that was marked as broken.
     commits: []const Commit,
     verdicts: []const ?Verdict,
+    /// The boot in which NixOS was last told to switch to a commit.
+    boot: ?[]const u8 = null,
 
     /// The format of the saved search.
     pub const version = 1;

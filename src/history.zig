@@ -13,6 +13,8 @@ pub const Attempt = struct {
     /// Null when no result was recorded: it is still running, or it was cut
     /// off by a crash or a power loss. The log alone cannot tell which.
     outcome: ?event.Outcome = null,
+    /// The event with the outcome, which says when it ended.
+    finished: ?event.Id = null,
     /// The latest verdict wins.
     mark: ?Mark = null,
 };
@@ -104,6 +106,7 @@ pub fn attempts(arena: std.mem.Allocator, events: []const event.Event, diagnosti
                 const attempt = &result.items[i];
                 if (attempt.outcome != null) return error.FinishedTwice;
                 attempt.outcome = finished.outcome;
+                attempt.finished = e.id;
             },
             .marked => |marked| {
                 const i = index.get(marked.attempt.ulid.raw()) orelse return error.UnknownAttempt;
@@ -134,6 +137,7 @@ test "combines the events of an attempt, and the last verdict wins" {
     const result = try attempts(arena.allocator(), &.{ start, cancel, verdictEvent('3', .good), verdictEvent('4', .bad) }, &diagnostics);
     try testing.expectEqual(1, result.len);
     try testing.expectEqual(.cancelled, std.meta.activeTag(result[0].outcome.?));
+    try testing.expect(result[0].finished.?.eql(cancel.id));
     try testing.expectEqual(.bad, result[0].mark.?.verdict);
 }
 

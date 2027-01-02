@@ -16,6 +16,8 @@ pub const Machine = struct {
     current_system: []const u8 = "/run/current-system",
     booted_kernel: []const u8 = "/run/booted-system/kernel",
     system_profile: []const u8 = "/nix/var/nix/profiles/system",
+    /// Linux makes up a new one at every start.
+    boot_id: []const u8 = "/proc/sys/kernel/random/boot_id",
 };
 
 /// What to do with the complaints of a program that fails.
@@ -110,6 +112,19 @@ pub fn systemAt(io: std.Io, arena: std.mem.Allocator, path: []const u8) ?core.St
     return core.StorePath.parse(readLink(io, arena, path) orelse return null) catch null;
 }
 
+/// Tells whether the machine was restarted in between. `NoBootId` rather than
+/// an empty one, as that would make all boots look the same.
+pub fn bootId(io: std.Io, arena: std.mem.Allocator, machine: Machine) ![]const u8 {
+    const file = try std.Io.Dir.cwd().openFile(io, machine.boot_id, .{});
+    defer file.close(io);
+    // The kernel says that the file has 0 bytes, so read until it ends.
+    var buffer: [64]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
+    const text = try reader.interface.allocRemaining(arena, .limited(1024));
+    const id = std.mem.trim(u8, text, "\n");
+    return if (id.len > 0) id else error.NoBootId;
+}
+
 /// The system that boots by default. The profile points at a generation, which
 /// points at the system.
 pub fn bootDefault(io: std.Io, arena: std.mem.Allocator, machine: Machine) ?core.StorePath {
@@ -139,4 +154,12 @@ test "a program that was killed was not stopped with Ctrl-C" {
     };
     for (cases) |case|
         try std.testing.expectEqual(case[1], try wait(std.testing.io, &.{ "sh", "-c", case[0] }, .inherit));
+}
+
+test "reads the boot id from the kernel" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const id = try bootId(std.testing.io, arena.allocator(), .{});
+    try std.testing.expectEqual(36, id.len); // a UUID
+    try std.testing.expectError(error.NoBootId, bootId(std.testing.io, arena.allocator(), .{ .boot_id = "/dev/null" }));
 }

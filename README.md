@@ -24,7 +24,7 @@ Add it to your NixOS config. No flakes needed:
 { pkgs, ... }:
 {
   environment.systemPackages = [
-    (import (fetchTarball "https://github.com/stormogulen/nixos-history/archive/v0.3.0.tar.gz") {
+    (import (fetchTarball "https://github.com/stormogulen/nixos-history/archive/v0.3.1.tar.gz") {
       inherit pkgs;
     })
   ];
@@ -157,6 +157,8 @@ name the two ends yourself: `nixos-history bisect HEAD~20 HEAD`.
 - NixOS only gets it as a `test`. A restart brings the usual system back, and so
   does the end of the search. Use `bisect again` to go on after a restart, and
   `bisect stop` to give up.
+- An answer only counts if the commit under test is the system that is running.
+  After a crash you can say `broke` right away, but not `worked`.
 - A commit that does not build is skipped. If the culprit is next to it, both
   are named.
 - It needs a config in Git, with commits that were made before the switch. Small

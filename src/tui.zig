@@ -7,6 +7,7 @@ const std = @import("std");
 const core = @import("core");
 const vaxis = @import("vaxis");
 const Ids = @import("ids.zig").Ids;
+const programs = @import("programs.zig");
 const Store = @import("store.zig").Store;
 const Long = @import("time.zig").Long;
 const Short = @import("time.zig").Short;
@@ -32,6 +33,9 @@ pub const Tui = struct {
     store: Store,
     /// Makes the ids of the events written here.
     ids: *Ids,
+    /// The link to the running system. Null if the history may be from another
+    /// machine, as the two then have nothing to do with each other.
+    current_system: ?[]const u8,
 
     /// Holds `attempts` and the rows made from them.
     history_arena: std.heap.ArenaAllocator,
@@ -65,11 +69,13 @@ pub const Tui = struct {
         gpa: std.mem.Allocator,
         store: Store,
         ids: *Ids,
+        current_system: ?[]const u8,
     ) !*Tui {
         const self = try gpa.create(Tui);
         self.* = .{
             .store = store,
             .ids = ids,
+            .current_system = current_system,
             .history_arena = .init(gpa),
             .details_arena = .init(gpa),
             .note = .init(gpa),
@@ -119,7 +125,8 @@ pub const Tui = struct {
         const a = arena.allocator();
         var diagnostics: core.log.Diagnostics = .{};
         const attempts = try self.store.attempts(a, &diagnostics);
-        const available = if (try self.store.available(a)) |value| if (value.isCurrent(attempts)) value else null else null;
+        const running = if (self.current_system) |path| programs.systemAt(self.store.io, a, path) else null;
+        const available = if (try self.store.available(a)) |value| if (value.isCurrent(running, attempts)) value else null else null;
         const label = try a.create(vxfw.Border.BorderLabel);
         label.* = .{ .alignment = .top_left, .text = if (available) |value| switch (value.result) {
             .up_to_date => " History ",
@@ -514,7 +521,7 @@ const Harness = struct {
             };
             for (files) |file| try from.copyFile(file, to, file, io, .{});
         } else try to.writeFile(io, .{ .sub_path = "history.jsonl", .data = "" });
-        self.tui = try .create(testing.allocator, .{ .io = io, .dir = to }, &self.ids);
+        self.tui = try .create(testing.allocator, .{ .io = io, .dir = to }, &self.ids, null);
     }
 
     fn deinit(self: *Harness) void {

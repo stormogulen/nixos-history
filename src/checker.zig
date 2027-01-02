@@ -29,11 +29,15 @@ pub const Checker = struct {
     };
 
     /// Checks, saves the result, and sends a notification if it is news.
-    /// `Interrupted` after Ctrl-C.
+    /// `Interrupted` after Ctrl-C, and `SystemChanged` if another system was put
+    /// in use meanwhile. What was known before then stays.
     pub fn check(self: Checker) !Report {
+        const id = try self.ids.next(); // now, as a check can take hours
         const base = programs.systemAt(self.io, self.arena, self.machine.current_system) orelse return error.NoRunningSystem;
         const result = try self.find(base);
-        const available: Available = .{ .id = try self.ids.next(), .base = base, .result = result };
+        const running = programs.systemAt(self.io, self.arena, self.machine.current_system) orelse return error.NoRunningSystem;
+        if (!running.eql(base)) return error.SystemChanged;
+        const available: Available = .{ .id = id, .base = base, .result = result };
         const message = try core.available.message(self.arena, result, try self.changes(available), self.highlight);
 
         const previous = try self.store.available(self.arena);
@@ -177,6 +181,21 @@ test "checks a copy, and tells about each update once" {
     interrupted.commands.update = &.{ "sh", "-c", "kill -INT $$" };
     try testing.expectError(error.Interrupted, interrupted.check());
     try testing.expectEqual(.up_to_date, std.meta.activeTag((try store.available(a)).?.result));
+
+    // Nor is a comparison with a system that is no longer in use.
+    var overtaken = checker;
+    overtaken.commands.update = &.{ "sh", "-c", try std.fmt.allocPrint(a, "printf new > .tack/lock; ln -sfn {s} '{s}/current'", .{ new, root }) };
+    const known = (try store.available(a)).?;
+    try testing.expectError(error.SystemChanged, overtaken.check());
+    try testing.expect(known.id.eql((try store.available(a)).?.id));
+
+    // The id says when a check began, so what happens during it is newer.
+    var slow = checker;
+    slow.commands.update = &.{ "sh", "-c", "printf new > .tack/lock; sleep 0.2" };
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "next", .data = new });
+    const before = std.Io.Timestamp.now(testing.io, .real).toMilliseconds();
+    const report = try slow.check();
+    try testing.expect(report.available.id.unixMillis() < @as(u64, @intCast(before)) + 200);
 
     const told = try tmp.dir.readFileAlloc(testing.io, "told", a, .unlimited);
     try testing.expectEqualStrings(
